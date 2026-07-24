@@ -1,0 +1,30 @@
+name: CamAI platform CI
+on:
+  push:
+    paths: ["platform/**", ".github/workflows/platform-ci.yml"]
+  pull_request:
+    paths: ["platform/**"]
+permissions:
+  contents: read
+jobs:
+  api-ai:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r platform/services/api/requirements-dev.txt -r platform/services/ai/requirements-dev.txt
+      - run: ruff check platform/services/api platform/services/ai
+      - run: pytest platform/services/api/tests platform/services/ai/tests
+  web:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: platform/apps/web}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: {version: 10.15.1}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: pnpm, cache-dependency-path: platform/apps/web/pnpm-lock.yaml}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build

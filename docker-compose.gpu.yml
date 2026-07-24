@@ -1,0 +1,62 @@
+name: camai
+
+services:
+  go2rtc:
+    build:
+      context: ./go2rtc
+    restart: unless-stopped
+    environment:
+      NVR_HOST: ${NVR_HOST}
+      NVR_RTSP_PORT: ${NVR_RTSP_PORT:-554}
+      NVR_USERNAME: ${NVR_USERNAME}
+      NVR_PASSWORD: ${NVR_PASSWORD}
+      NVR_CHANNEL: ${NVR_CHANNEL:-1}
+      NVR_LIVE_SUBTYPE: ${NVR_LIVE_SUBTYPE:-1}
+      NVR_AI_SUBTYPE: ${NVR_AI_SUBTYPE:-0}
+      WEBRTC_CANDIDATE: ${CAMAI_WEBRTC_CANDIDATE:-127.0.0.1:18555}
+    ports:
+      - "${CAMAI_WEBRTC_PORT:-18555}:8555/tcp"
+      - "${CAMAI_WEBRTC_PORT:-18555}:8555/udp"
+    volumes:
+      - ./data:/data
+    networks:
+      - camai
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.gpu
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      DATA_DIR: /data
+      AI_RTSP_URL: rtsp://go2rtc:8554/ai
+      GO2RTC_URL: http://go2rtc:1984/go2rtc
+      CAMERA_NAME: ${CAMERA_NAME:-Camera cổng chính}
+      CAMERA_LOCATION: ${CAMERA_LOCATION:-NVR - Kênh 1}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Bangkok}
+      AI_ENABLED: ${AI_ENABLED:-true}
+      AI_FPS: ${AI_FPS:-4.0}
+      AI_DEVICE: "cuda"
+      LD_LIBRARY_PATH: "/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:/usr/local/lib/python3.12/dist-packages/nvidia/cublas/lib"
+      AI_MAX_FRAME_WIDTH: ${AI_MAX_FRAME_WIDTH:-1280}
+      AI_ROI_Y_MIN_RATIO: ${AI_ROI_Y_MIN_RATIO:-0.3}
+    volumes:
+      - ./data:/data
+      - ./model-cache:/root/.cache
+      - ./backend/app:/srv/camai/app
+    ports:
+      - "${CAMAI_APP_BIND_ADDRESS:-127.0.0.1}:${CAMAI_APP_PORT:-8080}:8000"
+    depends_on:
+      - go2rtc
+    networks:
+      - camai
+
+networks:
+  camai:

@@ -1,0 +1,228 @@
+﻿<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#07111f" />
+    <meta
+      name="description"
+      content="CamAI - giám sát và nhận diện biển số xe từ NVR qua WebRTC"
+    />
+    <title>CamAI · Nhận diện biển số</title>
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <aside class="sidebar" aria-label="Điều hướng chính">
+      <a class="brand" href="#live" aria-label="CamAI - Trang chính">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" role="img">
+            <path d="M8 12.5h6l2.2-3h7.6l2.2 3h6a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-12a4 4 0 0 1 4-4Z" />
+            <circle cx="20" cy="22" r="7" />
+            <circle cx="20" cy="22" r="3" />
+          </svg>
+        </span>
+        <span class="brand-copy"><strong>CamAI</strong><small>Vision Control</small></span>
+      </a>
+
+      <nav class="nav-list">
+        <a class="nav-item active" href="#live" data-nav="live">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h8A2.5 2.5 0 0 1 17 6.5v1.7l3.2-1.9a.55.55 0 0 1 .8.48v10.44a.55.55 0 0 1-.8.48L17 15.8v1.7a2.5 2.5 0 0 1-2.5 2.5h-8A2.5 2.5 0 0 1 4 17.5v-11Z" /></svg>
+          <span>Trực tiếp</span>
+        </a>
+        <a class="nav-item" href="#events" data-nav="events">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2.5 4a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3ZM6 17h12l-3.6-4.5-2.8 3.2-1.8-2.1L6 17Z" /></svg>
+          <span>Sự kiện</span>
+        </a>
+        <a class="nav-item" href="/api/docs" target="_blank" rel="noreferrer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm8 2.5V8h3.5L14 4.5ZM8 12v2h8v-2H8Zm0 4v2h6v-2H8Z" /></svg>
+          <span>API</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-status">
+        <span class="status-dot" id="side-status-dot"></span>
+        <span><strong id="side-status-title">Đang kết nối</strong><small id="side-status-copy">Kiểm tra hệ thống…</small></span>
+      </div>
+    </aside>
+
+    <main class="main-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">TRUNG TÂM GIÁM SÁT</p>
+          <h1>Nhận diện biển số xe</h1>
+        </div>
+        <div class="top-actions">
+          <div class="clock-block">
+            <strong id="current-time">--:--:--</strong>
+            <span id="current-date">--/--/----</span>
+          </div>
+          <button class="icon-button" id="refresh-button" type="button" title="Làm mới dữ liệu" aria-label="Làm mới dữ liệu">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.1 7A8 8 0 1 0 20 14h-2.1a6 6 0 1 1-.35-4H14v2h7V5h-2v2Z" /></svg>
+          </button>
+        </div>
+      </header>
+
+      <section class="content">
+        <div class="stats-grid" aria-label="Thống kê nhanh">
+          <article class="stat-card accent-blue">
+            <span class="stat-icon"><svg viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h8A2.5 2.5 0 0 1 17 6.5v1.7l3.2-1.9a.55.55 0 0 1 .8.48v10.44a.55.55 0 0 1-.8.48L17 15.8v1.7a2.5 2.5 0 0 1-2.5 2.5h-8A2.5 2.5 0 0 1 4 17.5v-11Z" /></svg></span>
+            <div><span>Trạng thái camera</span><strong id="camera-stat">Đang kiểm tra</strong><small id="camera-detail">go2rtc / WebRTC</small></div>
+          </article>
+          <article class="stat-card accent-green">
+            <span class="stat-icon"><svg viewBox="0 0 24 24"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm1 3v8h14V8H5Zm2 2h4v2H7v-2Zm0 3h7v2H7v-2Z" /></svg></span>
+            <div><span>Phát hiện hôm nay</span><strong id="today-stat">0</strong><small>sự kiện biển số</small></div>
+          </article>
+          <article class="stat-card accent-purple">
+            <span class="stat-icon"><svg viewBox="0 0 24 24"><path d="M7 3h10v3h2a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2V3Zm2 3h6V5H9v1Zm-2 5v2h10v-2H7Zm0 4v2h7v-2H7Z" /></svg></span>
+            <div><span>Biển số duy nhất</span><strong id="unique-stat">0</strong><small>trong cơ sở dữ liệu</small></div>
+          </article>
+          <article class="stat-card accent-amber">
+            <span class="stat-icon"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm1 5v4.6l3.2 2-.9 1.5L11 12.5V7h2Z" /></svg></span>
+            <div><span>Tổng lượt ghi nhận</span><strong id="total-stat">0</strong><small>toàn bộ thời gian</small></div>
+          </article>
+        </div>
+
+        <section class="live-layout" id="live">
+          <div class="cameras-wrapper" style="display: flex; flex-direction: column; gap: 16px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; padding-left: 10px;">
+              <h2 style="margin: 0; font-size: 20px;">Danh sách Camera</h2>
+              <button class="primary-button" id="add-camera-btn" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-7-7h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                Thêm camera
+              </button>
+            </div>
+            <div id="cameras-container" class="cameras-container">
+              <!-- Dynamically populated from /api/cameras -->
+            </div>
+          </div>
+
+          <aside class="panel ai-panel" style="display: flex; flex-direction: column;">
+            <div class="panel-heading compact">
+              <div><p class="eyebrow">XỬ LÝ THỜI GIAN THỰC</p><h2>Hàng chờ AI</h2></div>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="result-count" id="queue-count" style="margin: 0;">0 chờ</span>
+                <label class="switch" title="Bật hoặc tắt nhận diện tự động">
+                  <input id="ai-toggle" type="checkbox" />
+                  <span></span>
+                </label>
+              </div>
+            </div>
+            
+            <div style="display: none;">
+              <strong id="ai-state-title"></strong>
+              <p id="ai-state-copy"></p>
+              <dd id="frames-metric"></dd>
+              <dd id="events-metric"></dd>
+              <dd id="speed-metric"></dd>
+              <button id="upload-button"></button>
+              <input id="upload-input" type="file" />
+            </div>
+            
+            <div id="queue-container" style="flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 12px 0;">
+              <!-- Thumbnails injected here via app.js -->
+            </div>
+            
+            <div class="empty-state" id="queue-empty-state" style="flex-grow: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 20px 0;">
+              <svg viewBox="0 0 64 64" aria-hidden="true" style="width: 48px; height: 48px;"><path d="M32 10a22 22 0 1 0 0 44 22 22 0 0 0 0-44Zm0 40a18 18 0 1 1 0-36 18 18 0 0 1 0 36Z" opacity="0.3"/><path d="M32 14v18l12 12" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+              <h3 style="font-size: 14px; margin-top: 12px;">Hàng chờ trống</h3>
+            </div>
+          </aside>
+        </section>
+
+        <section class="events-section" id="events">
+          <div class="section-heading">
+            <div><p class="eyebrow">NHẬT KÝ PHƯƠNG TIỆN</p><h2>Sự kiện nhận diện</h2></div>
+            <span class="result-count" id="result-count">0 kết quả</span>
+          </div>
+
+          <div class="filter-bar">
+            <label class="search-field">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 19.6-4.3-4.3A7.5 7.5 0 1 0 15.3 17l4.3 4.3L21 19.6ZM5 11a6 6 0 1 1 12 0 6 6 0 0 1-12 0Z" /></svg>
+              <input id="search-input" type="search" placeholder="Tìm biển số…" maxlength="32" />
+            </label>
+            <label class="date-field"><span>Từ ngày</span><input id="date-from" type="date" /></label>
+            <label class="date-field"><span>Đến ngày</span><input id="date-to" type="date" /></label>
+            <label class="select-field"><span>Camera</span>
+              <select id="camera-filter">
+                <option value="">Tất cả camera</option>
+              </select>
+            </label>
+            <label class="select-field"><span>Loại xe</span>
+              <select id="vehicle-type-filter">
+                <option value="">Tất cả</option>
+                <option value="Xe máy">Xe máy</option>
+                <option value="Xe ô tô">Xe ô tô</option>
+              </select>
+            </label>
+            <button class="secondary-button" id="clear-filter" type="button">Xóa lọc</button>
+          </div>
+
+          <div class="event-grid" id="event-grid" aria-live="polite"></div>
+          <div class="empty-state" id="empty-state" hidden>
+            <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M8 14h48a4 4 0 0 1 4 4v28a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V18a4 4 0 0 1 4-4Zm4 8v20h40V22H12Zm4 5h13v5H16v-5Zm0 8h24v4H16v-4Z" /></svg>
+            <h3>Chưa có sự kiện phù hợp</h3>
+            <p>Khi AI nhận diện được biển số, ảnh và thông tin sẽ xuất hiện tại đây.</p>
+          </div>
+          <div class="pagination">
+            <button class="secondary-button" id="previous-page" type="button">Trang trước</button>
+            <span id="page-label">Trang 1</span>
+            <button class="secondary-button" id="next-page" type="button">Trang sau</button>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <dialog id="camera-modal" class="modal">
+      <form method="dialog" id="camera-form">
+        <h3>Thêm Camera Mới</h3>
+        <div class="tabs" style="display: flex; gap: 8px; margin-bottom: 12px;">
+          <button type="button" class="tab-btn active" data-tab="rtsp">Link RTSP</button>
+          <button type="button" class="tab-btn" data-tab="upload">Tải lên Video</button>
+        </div>
+        
+        <label>
+          Tên camera:
+          <input type="text" name="name" required placeholder="VD: Cổng chính">
+        </label>
+        <label>
+          Vị trí:
+          <input type="text" name="location" required placeholder="VD: NVR - Kênh 1">
+        </label>
+        
+        <label id="rtsp-input-group">
+          Link RTSP:
+          <input type="url" name="rtsp_url" id="rtsp_url_input" required placeholder="rtsp://admin:123456@192.168.1.10:554/cam/realmonitor?channel=1&subtype=0">
+        </label>
+        
+        <label id="upload-input-group" style="display: none; width: 100%;">
+          Tệp Video (MP4):
+          <div style="border: 2px dashed #4b5563; padding: 20px; text-align: center; border-radius: 8px; margin-top: 8px; cursor: pointer;" onclick="document.getElementById('video_file_input').click()">
+            <svg viewBox="0 0 24 24" style="width: 32px; height: 32px; fill: #9ca3af; margin-bottom: 8px;"><path d="M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z"/></svg>
+            <br>
+            <span style="color: #e5e7eb;">Nhấn vào đây để chọn file video MP4</span>
+            <input type="file" name="video_file" id="video_file_input" accept="video/mp4" style="display: none;" onchange="this.previousElementSibling.textContent = this.files[0] ? this.files[0].name : 'Nhấn vào đây để chọn file video MP4'">
+          </div>
+        </label>
+        
+        <div class="modal-actions">
+          <button type="button" class="secondary-button" onclick="document.getElementById('camera-modal').close()">Hủy</button>
+          <button type="submit" class="primary-button" id="camera-submit-btn">Lưu Camera</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+
+    <div id="lightbox" class="lightbox">
+      <button class="lightbox-close" type="button" title="��ng"><svg viewBox="0 0 24 24" style="width:24px"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
+      <div class="lightbox-content">
+        <img id="lightbox-img" class="lightbox-img" src="" alt="" />
+      </div>
+    </div>
+
+
+<script src="/app.js" defer></script>
+  </body>
+</html>

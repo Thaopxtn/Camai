@@ -1,0 +1,224 @@
+name: camai-platform
+
+x-api-env: &api-env
+  APP_ENV: production
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-camai}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-camai}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER:-camai}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672//
+  JWT_SECRET: ${JWT_SECRET}
+  CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY}
+  INTERNAL_AI_TOKEN: ${INTERNAL_AI_TOKEN}
+  BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-admin@camai.vn}
+  BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD}
+  SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,camai.local}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8090,http://127.0.0.1:8090}
+  GO2RTC_URL: http://go2rtc:1984/go2rtc
+  EVENT_DATA_DIR: /data/events
+  NVR_TIMEZONE: ${NVR_TIMEZONE:-Asia/Ho_Chi_Minh}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  NVR_HOST: ${NVR_HOST:-}
+  NVR_HTTP_PORT: ${NVR_HTTP_PORT:-8001}
+  NVR_TCP_PORT: ${NVR_TCP_PORT:-37771}
+  NVR_RTSP_PORT: ${NVR_RTSP_PORT:-554}
+  NVR_USERNAME: ${NVR_USERNAME:-}
+  NVR_PASSWORD: ${NVR_PASSWORD:-}
+  NVR_CHANNEL: ${NVR_CHANNEL:-1}
+  CAMERA_NAME: ${CAMERA_NAME:-Camera cổng chính}
+  CAMERA_LOCATION: ${CAMERA_LOCATION:-Chưa cấu hình}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-camai}
+      POSTGRES_USER: ${POSTGRES_USER:-camai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-camai} -d ${POSTGRES_DB:-camai}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [camai]
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [camai]
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-camai}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    networks: [camai]
+
+  go2rtc:
+    build:
+      context: ../go2rtc
+    restart: unless-stopped
+    environment:
+      NVR_HOST: ${NVR_HOST}
+      NVR_RTSP_PORT: ${NVR_RTSP_PORT:-554}
+      NVR_USERNAME: ${NVR_USERNAME}
+      NVR_PASSWORD: ${NVR_PASSWORD}
+      NVR_CHANNEL: ${NVR_CHANNEL:-1}
+      NVR_LIVE_SUBTYPE: ${NVR_LIVE_SUBTYPE:-1}
+      NVR_AI_SUBTYPE: ${NVR_AI_SUBTYPE:-0}
+      WEBRTC_CANDIDATE: ${CAMAI_WEBRTC_CANDIDATE:-127.0.0.1:28555}
+    ports:
+      - "${CAMAI_WEBRTC_PORT:-28555}:8555/tcp"
+      - "${CAMAI_WEBRTC_PORT:-28555}:8555/udp"
+    networks: [camai]
+
+  api:
+    build:
+      context: ./services/api
+    restart: unless-stopped
+    environment: *api-env
+    volumes:
+      - event-data:/data/events
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      go2rtc: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+    networks: [camai]
+
+  celery-worker:
+    build:
+      context: ./services/api
+    restart: unless-stopped
+    command: ["celery", "-A", "app.tasks:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
+    environment: *api-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    networks: [camai]
+
+  ai-worker:
+    profiles: ["ai"]
+    build:
+      context: ./services/ai
+      args:
+        INSTALL_AI_EXTRAS: "true"
+    restart: unless-stopped
+    environment:
+      CAMAI_API_URL: http://api:8000/api/v1
+      INTERNAL_AI_TOKEN: ${INTERNAL_AI_TOKEN}
+      GO2RTC_RTSP_BASE: rtsp://go2rtc:8554
+      EVENT_DATA_DIR: /data/events
+      AI_MODEL: ${AI_MODEL:-yolo11n.pt}
+      AI_DEVICE: ${AI_DEVICE:-cpu}
+      AI_TRACKER: ${AI_TRACKER:-botsort}
+      AI_OCR_ENGINE: ${AI_OCR_ENGINE:-paddle}
+      AI_PLATE_MODEL: ${AI_PLATE_MODEL:-/models/license-plate.onnx}
+      AI_FPS: ${AI_FPS:-3}
+    volumes:
+      - ./models:/models
+      - event-data:/data/events
+      - ai-cache:/root/.cache
+    depends_on:
+      api: {condition: service_healthy}
+    networks: [camai]
+
+  web:
+    build:
+      context: ./apps/web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: "1"
+    depends_on:
+      api: {condition: service_healthy}
+    networks: [camai]
+
+  gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${CAMAI_GATEWAY_PORT:-8090}:8080"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api: {condition: service_healthy}
+      web: {condition: service_started}
+      go2rtc: {condition: service_started}
+    networks: [camai]
+
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.10.0
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks: [camai]
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:11.5.2
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+    networks: [camai]
+
+  loki:
+    profiles: ["monitoring"]
+    image: grafana/loki:3.4.2
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - ./deploy/loki/loki.yml:/etc/loki/local-config.yaml:ro
+      - loki-data:/loki
+    networks: [camai]
+
+  tempo:
+    profiles: ["monitoring"]
+    image: grafana/tempo:2.7.1
+    command: ["-config.file=/etc/tempo.yml"]
+    volumes:
+      - ./deploy/tempo/tempo.yml:/etc/tempo.yml:ro
+      - tempo-data:/var/tempo
+    networks: [camai]
+
+networks:
+  camai:
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  event-data:
+  ai-cache:
+  prometheus-data:
+  grafana-data:
+  loki-data:
+  tempo-data:

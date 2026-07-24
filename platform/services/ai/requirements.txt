@@ -1,0 +1,7 @@
+numpy>=1.26,<3
+opencv-python-headless>=4.10,<5
+httpx>=0.28,<1
+pydantic-settings>=2.7,<3
+av>=14,<17
+tenacity>=9,<10
+structlog>=25,<26

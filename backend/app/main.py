@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import subprocess
+from contextlib import asynccontextmanager
+from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from dataclasses import asdict
+
+import cv2
+import httpx
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.base import BaseHTTPMiddleware
+from websockets.asyncio.client import connect as websocket_connect
+
+from pydantic import BaseModel
+
+from .config import settings
+from .database import EventDatabase, CameraRecord
+from .lpr import LprEngine
+from .plates import normalize_plate
+from .worker import EventProcessor, RecognitionWorker
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+LOGGER = logging.getLogger(__name__)
+
+settings.data_dir.mkdir(parents=True, exist_ok=True)
+settings.event_dir.mkdir(parents=True, exist_ok=True)
+(settings.data_dir / "videos").mkdir(parents=True, exist_ok=True)
+database = EventDatabase(settings.database_path)
+engine = LprEngine(settings.ai_min_detection_confidence)
+processor = EventProcessor(settings, database, engine)
+workers: dict[str, RecognitionWorker] = {}
+ffmpeg_processes: dict[str, subprocess.Popen] = {}
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+async def register_camera_to_go2rtc(camera_id: str, rtsp_url: str):
+    if rtsp_url.startswith("file://"):
+        return
+
+    async with httpx.AsyncClient() as client:
+        try:
+            await client.put(
+                f"{settings.go2rtc_url}/api/streams",
+                params={"src": rtsp_url, "name": camera_id}
+            )
+        except httpx.HTTPError:
+            LOGGER.warning(f"Failed to register camera {camera_id} to go2rtc")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    cameras = database.list_cameras()
+    for cam_dict in cameras:
+        cam = CameraRecord(**cam_dict)
+        await register_camera_to_go2rtc(cam.id, cam.rtsp_url)
+        w = RecognitionWorker(settings, processor, cam)
+        workers[cam.id] = w
+        w.start()
+    try:
+        yield
+    finally:
+        for w in workers.values():
+            w.stop()
+        for p in ffmpeg_processes.values():
+            p.terminate()
+
+
+app = FastAPI(
+    title="CamAI License Plate Monitor",
+    version="1.0.0",
+    docs_url="/api/docs",
+    openapi_url="/api/openapi.json",
+    lifespan=lifespan,
+)
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        return response
+
+
+app.add_middleware(SecurityHeadersMiddleware)
+
+
+@app.api_route("/go2rtc/{path:path}", methods=["GET", "POST"], include_in_schema=False)
+async def go2rtc_http_proxy(path: str, request: Request) -> Response:
+    """Same-origin proxy for go2rtc's player assets and restricted HTTP API."""
+    target = f"{settings.go2rtc_url}/{path}"
+    if request.url.query:
+        target = f"{target}?{request.url.query}"
+    try:
+        body = await request.body()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            upstream = await client.request(
+                request.method,
+                target,
+                content=body,
+                headers={
+                    "content-type": request.headers.get(
+                        "content-type", "application/octet-stream"
+                    )
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="go2rtc is unavailable") from exc
+
+    response_headers = {}
+    for header in ("content-type", "cache-control", "etag", "last-modified"):
+        if header in upstream.headers:
+            response_headers[header] = upstream.headers[header]
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=response_headers,
+    )
+
+
+@app.websocket("/go2rtc/api/ws")
+async def go2rtc_websocket_proxy(client_socket: WebSocket) -> None:
+    """Relay go2rtc signaling/media WebSockets without exposing its API port."""
+    await client_socket.accept()
+    target = settings.go2rtc_url.replace("http://", "ws://", 1) + "/api/ws"
+    if client_socket.url.query:
+        target = f"{target}?{client_socket.url.query}"
+
+    try:
+        async with websocket_connect(target, max_size=None) as upstream_socket:
+            async def client_to_upstream() -> None:
+                while True:
+                    message = await client_socket.receive()
+                    if message["type"] == "websocket.disconnect":
+                        return
+                    if message.get("text") is not None:
+                        await upstream_socket.send(message["text"])
+                    elif message.get("bytes") is not None:
+                        await upstream_socket.send(message["bytes"])
+
+            async def upstream_to_client() -> None:
+                async for message in upstream_socket:
+                    if isinstance(message, str):
+                        await client_socket.send_text(message)
+                    else:
+                        await client_socket.send_bytes(message)
+
+            tasks = {
+                asyncio.create_task(client_to_upstream()),
+                asyncio.create_task(upstream_to_client()),
+            }
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*done, *pending, return_exceptions=True)
+    except (OSError, WebSocketDisconnect):
+        LOGGER.info("go2rtc WebSocket proxy disconnected")
+    finally:
+        try:
+            await client_socket.close()
+        except RuntimeError:
+            pass
+
+
+@app.get("/api/health")
+async def health() -> dict:
+    go2rtc_online = False
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            response = await client.get(f"{settings.go2rtc_url}/api/streams")
+            go2rtc_online = response.is_success
+    except httpx.HTTPError:
+        pass
+    
+    recognition_statuses = {cam_id: w.status() for cam_id, w in workers.items()}
+    return {
+        "status": "ok",
+        "go2rtc_online": go2rtc_online,
+        "recognition": recognition_statuses,
+    }
+
+
+@app.get("/api/config")
+def public_config() -> dict:
+    return {
+        "timezone": settings.app_timezone,
+        "cameras": database.list_cameras(),
+    }
+
+
+class CameraCreate(BaseModel):
+    name: str
+    location: str
+    rtsp_url: str
+
+@app.get("/api/cameras")
+def get_cameras() -> dict:
+    return {"items": database.list_cameras()}
+
+@app.post("/api/cameras")
+async def add_camera(data: CameraCreate) -> dict:
+    cam_id = f"cam_{uuid.uuid4().hex[:8]}"
+    cam = CameraRecord(
+        id=cam_id,
+        name=data.name,
+        location=data.location,
+        rtsp_url=data.rtsp_url
+    )
+    database.add_camera(cam)
+    await register_camera_to_go2rtc(cam.id, cam.rtsp_url)
+    w = RecognitionWorker(settings, processor, cam)
+    workers[cam.id] = w
+    w.start()
+    return {"status": "ok", "camera": asdict(cam) if hasattr(cam, '__dataclass_fields__') else cam.__dict__}
+
+import shutil
+import uuid
+
+@app.post("/api/cameras/upload")
+async def upload_camera(
+    name: Annotated[str, Form()],
+    location: Annotated[str, Form()],
+    video: UploadFile = File(...)
+) -> dict:
+    camera_id = f"cam_{uuid.uuid4().hex[:8]}"
+    video_dir = settings.data_dir / "videos"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Save the uploaded file
+    file_path = video_dir / f"{camera_id}.mp4"
+    with open(file_path, "wb") as buffer:
+        shutil.copyfileobj(video.file, buffer)
+
+    # For go2rtc to serve local files dynamically, we push via ffmpeg subprocess
+    rtsp_url = f"file:///data/videos/{camera_id}.mp4"
+    
+    # Register to go2rtc
+    await register_camera_to_go2rtc(camera_id, rtsp_url)
+
+    record = CameraRecord(
+        id=camera_id,
+        name=name,
+        location=location,
+        rtsp_url=rtsp_url
+    )
+    database.add_camera(record)
+
+    worker = RecognitionWorker(settings, processor, record)
+    workers[camera_id] = worker
+    worker.start()
+
+    return {"status": "success", "camera": {"id": camera_id, "name": name, "location": location, "rtsp_url": rtsp_url}}
+
+@app.delete("/api/cameras/{camera_id}")
+async def delete_camera(camera_id: str) -> dict:
+    database.delete_camera(camera_id)
+    if camera_id in workers:
+        workers[camera_id].stop()
+        del workers[camera_id]
+        
+    if camera_id in ffmpeg_processes:
+        ffmpeg_processes[camera_id].terminate()
+        del ffmpeg_processes[camera_id]
+            
+    return {"status": "ok"}
+
+
+@app.get("/api/cameras/{camera_id}/queue")
+def get_camera_queue(camera_id: str) -> dict:
+    if camera_id not in workers:
+        raise HTTPException(status_code=404, detail="Camera not found or not active")
+    snapshot = workers[camera_id].get_queue_snapshot()
+    return {"status": "ok", "items": snapshot}
+
+
+@app.get("/api/events")
+def list_events(
+    search: str = Query(default="", max_length=32),
+    date_from: str = Query(default="", max_length=40),
+    date_to: str = Query(default="", max_length=40),
+    camera: str = Query(default="", max_length=100),
+    vehicle_type: str = Query(default="", max_length=20),
+    limit: int = Query(default=48, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    compact_search = normalize_plate(search) if search else ""
+    return database.list_events(
+        search=compact_search,
+        date_from=date_from,
+        date_to=date_to,
+        camera=camera,
+        vehicle_type=vehicle_type,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/stats")
+def stats() -> dict:
+    try:
+        local_zone = ZoneInfo(settings.app_timezone)
+    except ZoneInfoNotFoundError:
+        local_zone = timezone.utc
+    local_now = datetime.now(local_zone)
+    today_local = datetime.combine(local_now.date(), time.min, tzinfo=local_zone)
+    tomorrow_local = today_local + timedelta(days=1)
+    today_start = today_local.astimezone(timezone.utc).isoformat()
+    tomorrow_start = tomorrow_local.astimezone(timezone.utc).isoformat()
+    return {
+        **database.stats(today_start, tomorrow_start),
+        "recognition": {cam_id: w.status() for cam_id, w in workers.items()},
+    }
+
+
+@app.post("/api/recognition/{action}")
+def recognition_action(action: str) -> dict:
+    if action not in {"start", "stop"}:
+        raise HTTPException(status_code=404, detail="Unknown recognition action")
+    for w in workers.values():
+        w.set_enabled(action == "start")
+    return {"status": "ok", "action": action}
+
+
+@app.post("/api/recognize")
+async def recognize_image(
+    file: Annotated[UploadFile, File(description="JPEG or PNG image")],
+) -> dict:
+    if file.content_type not in {"image/jpeg", "image/png", "image/webp"}:
+        raise HTTPException(status_code=415, detail="Chỉ hỗ trợ ảnh JPEG, PNG hoặc WebP")
+    raw = await file.read(settings.upload_max_bytes + 1)
+    if len(raw) > settings.upload_max_bytes:
+        raise HTTPException(status_code=413, detail="Ảnh lớn hơn giới hạn 10 MB")
+    frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Không đọc được dữ liệu ảnh")
+    if frame.shape[0] > 8000 or frame.shape[1] > 8000:
+        raise HTTPException(status_code=413, detail="Kích thước ảnh vượt quá 8000 px")
+
+    try:
+        events = await asyncio.to_thread(
+            processor.analyze_and_store, frame, "Upload", "Manual", allow_duplicates=True
+        )
+    except Exception as exc:
+        LOGGER.exception("Manual image recognition failed")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Mô hình nhận diện chưa sẵn sàng: {type(exc).__name__}",
+        ) from exc
+    return {"count": len(events), "items": events}
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> FileResponse:
+    return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+
+app.mount("/videos", StaticFiles(directory="/data/videos"), name="videos")
+app.mount("/media", StaticFiles(directory=settings.event_dir), name="media")
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
