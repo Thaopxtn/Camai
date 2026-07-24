@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import sqlite3
+import threading
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+
+@dataclass(frozen=True, slots=True)
+class EventRecord:
+    plate: str
+    display_plate: str
+    ocr_confidence: float
+    detection_confidence: float
+    captured_at: str
+    camera: str
+    location: str
+    vehicle_type: str
+    image_path: str
+    plate_image_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class CameraRecord:
+    id: str
+    name: str
+    location: str
+    rtsp_url: str
+
+
+class EventDatabase:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self._lock = threading.RLock()
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA foreign_keys=ON")
+        return connection
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def _initialize(self) -> None:
+        with self._lock, self._connection() as connection:
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plate TEXT NOT NULL,
+                    display_plate TEXT NOT NULL,
+                    ocr_confidence REAL NOT NULL,
+                    detection_confidence REAL NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    camera TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    vehicle_type TEXT NOT NULL,
+                    image_path TEXT NOT NULL,
+                    plate_image_path TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_captured_at
+                    ON events(captured_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_events_plate
+                    ON events(plate);
+                
+                CREATE TABLE IF NOT EXISTS cameras (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    rtsp_url TEXT NOT NULL
+                );
+                """
+            )
+
+    def insert(self, event: EventRecord) -> int:
+        values = asdict(event)
+        columns = ", ".join(values)
+        placeholders = ", ".join(f":{name}" for name in values)
+        with self._lock, self._connection() as connection:
+            cursor = connection.execute(
+                f"INSERT INTO events ({columns}) VALUES ({placeholders})", values
+            )
+            return int(cursor.lastrowid)
+
+    def list_events(
+        self,
+        *,
+        search: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        camera: str = "",
+        vehicle_type: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        parameters: dict[str, Any] = {"limit": limit, "offset": offset}
+        if search:
+            clauses.append("plate LIKE :search")
+            parameters["search"] = f"%{search}%"
+        if date_from:
+            clauses.append("captured_at >= :date_from")
+            parameters["date_from"] = date_from
+        if date_to:
+            clauses.append("captured_at <= :date_to")
+            parameters["date_to"] = date_to
+        if camera:
+            clauses.append("camera = :camera")
+            parameters["camera"] = camera
+        if vehicle_type:
+            clauses.append("vehicle_type = :vehicle_type")
+            parameters["vehicle_type"] = vehicle_type
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM events
+                {where}
+                ORDER BY captured_at DESC, id DESC
+                LIMIT :limit OFFSET :offset
+                """,
+                parameters,
+            ).fetchall()
+            total = connection.execute(
+                f"SELECT COUNT(*) AS count FROM events {where}", parameters
+            ).fetchone()["count"]
+
+        return {"items": [dict(row) for row in rows], "total": int(total)}
+
+    def stats(
+        self,
+        today_start: str = "0000",
+        tomorrow_start: str = "9999",
+    ) -> dict[str, int]:
+        with self._lock, self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(
+                        CASE WHEN captured_at >= :today_start
+                                  AND captured_at < :tomorrow_start
+                             THEN 1 ELSE 0 END
+                    ) AS today,
+                    COUNT(DISTINCT plate) AS unique_plates
+                FROM events
+                """,
+                {
+                    "today_start": today_start,
+                    "tomorrow_start": tomorrow_start,
+                },
+            ).fetchone()
+        return {
+            "total": int(row["total"] or 0),
+            "today": int(row["today"] or 0),
+            "unique_plates": int(row["unique_plates"] or 0),
+        }
+
+    def latest_for_plate(self, plate: str) -> dict[str, Any] | None:
+        with self._lock, self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM events
+                WHERE plate = ?
+                ORDER BY captured_at DESC, id DESC
+                LIMIT 1
+                """,
+                (plate,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def add_camera(self, camera: CameraRecord) -> None:
+        values = asdict(camera)
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                "INSERT INTO cameras (id, name, location, rtsp_url) VALUES (:id, :name, :location, :rtsp_url)",
+                values
+            )
+
+    def list_cameras(self) -> list[dict[str, Any]]:
+        with self._lock, self._connection() as connection:
+            rows = connection.execute("SELECT * FROM cameras ORDER BY name ASC").fetchall()
+            return [dict(row) for row in rows]
+
+    def delete_camera(self, camera_id: str) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute("DELETE FROM cameras WHERE id = ?", (camera_id,))
+
+    def get_camera(self, camera_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connection() as connection:
+            row = connection.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+            return dict(row) if row else None
+

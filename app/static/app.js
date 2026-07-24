@@ -1,0 +1,603 @@
+const state = {
+  limit: 24,
+  offset: 0,
+  total: 0,
+  pollTimer: null,
+  cameras: [],
+};
+
+const elements = {
+  aiToggle: document.querySelector("#ai-toggle"),
+  aiStateTitle: document.querySelector("#ai-state-title"),
+  aiStateCopy: document.querySelector("#ai-state-copy"),
+  cameraDetail: document.querySelector("#camera-detail"),
+  cameraStat: document.querySelector("#camera-stat"),
+  clearFilter: document.querySelector("#clear-filter"),
+  currentDate: document.querySelector("#current-date"),
+  currentTime: document.querySelector("#current-time"),
+  dateFrom: document.querySelector("#date-from"),
+  dateTo: document.querySelector("#date-to"),
+  emptyState: document.querySelector("#empty-state"),
+  eventGrid: document.querySelector("#event-grid"),
+  eventsMetric: document.querySelector("#events-metric"),
+  framesMetric: document.querySelector("#frames-metric"),
+  camerasContainer: document.querySelector("#cameras-container"),
+  addCameraBtn: document.querySelector("#add-camera-btn"),
+  cameraModal: document.querySelector("#camera-modal"),
+  cameraForm: document.querySelector("#camera-form"),
+  rtspInputGroup: document.querySelector("#rtsp-input-group"),
+  uploadInputGroup: document.querySelector("#upload-input-group"),
+  rtspUrlInput: document.querySelector("#rtsp_url_input"),
+  videoFileInput: document.querySelector("#video_file_input"),
+  submitBtn: document.querySelector("#camera-submit-btn"),
+  cameraFilter: document.querySelector("#camera-filter"),
+  vehicleTypeFilter: document.querySelector("#vehicle-type-filter"),
+  nextPage: document.querySelector("#next-page"),
+  pageLabel: document.querySelector("#page-label"),
+  previousPage: document.querySelector("#previous-page"),
+  refreshButton: document.querySelector("#refresh-button"),
+  resultCount: document.querySelector("#result-count"),
+  searchInput: document.querySelector("#search-input"),
+  sideStatusCopy: document.querySelector("#side-status-copy"),
+  sideStatusDot: document.querySelector("#side-status-dot"),
+  sideStatusTitle: document.querySelector("#side-status-title"),
+  todayStat: document.querySelector("#today-stat"),
+  toast: document.querySelector("#toast"),
+  totalStat: document.querySelector("#total-stat"),
+  uniqueStat: document.querySelector("#unique-stat"),
+  uploadButton: document.querySelector("#upload-button"),
+  uploadInput: document.querySelector("#upload-input"),
+  speedMetric: document.querySelector("#speed-metric"),
+};
+
+const icons = {
+  clock: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm1 5v4.6l3.2 2-.9 1.5L11 12.5V7h2Z" /></svg>',
+  location: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a8 8 0 0 0-8 8c0 5.7 8 12 8 12s8-6.3 8-12a8 8 0 0 0-8-8Zm0 11.2A3.2 3.2 0 1 1 12 6a3.2 3.2 0 0 1 0 6.4Z" /></svg>',
+  upload: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 7 8h3v5h4V8h3l-5-5ZM5 12H3v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7H5v-7Z" /></svg>',
+};
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>'"]/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;",
+  })[character]);
+}
+
+async function request(url, options = {}) {
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    let message = `Lỗi HTTP ${response.status}`;
+    try {
+      const data = await response.json();
+      message = data.detail || message;
+    } catch (_) { /* keep the status message */ }
+    throw new Error(message);
+  }
+  return response.json();
+}
+
+function showToast(message, isError = false) {
+  elements.toast.textContent = message;
+  elements.toast.classList.toggle("error", isError);
+  elements.toast.classList.add("show");
+  window.clearTimeout(showToast.timer);
+  showToast.timer = window.setTimeout(() => elements.toast.classList.remove("show"), 4200);
+}
+
+function updateClock() {
+  const now = new Date();
+  elements.currentTime.textContent = now.toLocaleTimeString("vi-VN", { hour12: false });
+  elements.currentDate.textContent = now.toLocaleDateString("vi-VN", { weekday: "short", day: "2-digit", month: "2-digit", year: "numeric" });
+}
+
+function formatDateTime(isoDate) {
+  if (!isoDate) return "Không xác định";
+  const date = new Date(isoDate);
+  return date.toLocaleString("vi-VN", {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  });
+}
+
+function eventCard(event) {
+  const confidence = Math.round(Number(event.ocr_confidence || 0) * 100);
+  return `
+    <article class="event-card">
+      <div class="event-scene">
+        <img src="${escapeHtml(event.image_path)}" alt="Ảnh phương tiện biển ${escapeHtml(event.display_plate)}" loading="lazy" />
+        <span class="confidence-badge">AI ${confidence}%</span>
+      </div>
+      <div class="event-body">
+        <div class="plate-row">
+          <img class="plate-thumb" src="${escapeHtml(event.plate_image_path)}" alt="Biển số ${escapeHtml(event.display_plate)}" loading="lazy" />
+          <div class="plate-copy"><strong>${escapeHtml(event.display_plate)}</strong><span>${escapeHtml(event.vehicle_type)}</span></div>
+        </div>
+        <div class="event-meta">
+          <span>${icons.clock}<i>${escapeHtml(formatDateTime(event.captured_at))}</i></span>
+          <span>${icons.location}<i>${escapeHtml(event.location)}</i></span>
+        </div>
+      </div>
+    </article>`;
+}
+
+function filterQuery() {
+  const parameters = new URLSearchParams({
+    limit: String(state.limit),
+    offset: String(state.offset),
+  });
+  if (elements.searchInput.value.trim()) parameters.set("search", elements.searchInput.value.trim());
+  if (elements.dateFrom.value) parameters.set("date_from", new Date(`${elements.dateFrom.value}T00:00:00`).toISOString());
+  if (elements.dateTo.value) parameters.set("date_to", new Date(`${elements.dateTo.value}T23:59:59.999`).toISOString());
+  if (elements.cameraFilter.value) parameters.set("camera", elements.cameraFilter.value);
+  if (elements.vehicleTypeFilter.value) parameters.set("vehicle_type", elements.vehicleTypeFilter.value);
+  return parameters;
+}
+
+async function loadEvents() {
+  const data = await request(`/api/events?${filterQuery()}`);
+  state.total = data.total;
+  elements.resultCount.textContent = `${data.total.toLocaleString("vi-VN")} kết quả`;
+  const newHtml = data.items.map(eventCard).join("");
+  if (elements.eventGrid._lastHtml !== newHtml) {
+    elements.eventGrid.innerHTML = newHtml;
+    elements.eventGrid._lastHtml = newHtml;
+  }
+  elements.eventGrid.hidden = data.items.length === 0;
+  elements.emptyState.hidden = data.items.length !== 0;
+  const page = Math.floor(state.offset / state.limit) + 1;
+  const pages = Math.max(1, Math.ceil(data.total / state.limit));
+  elements.pageLabel.textContent = `Trang ${page} / ${pages}`;
+  elements.previousPage.disabled = state.offset === 0;
+  elements.nextPage.disabled = state.offset + state.limit >= data.total;
+}
+
+function renderRecognition(recognitionMap, go2rtcOnline = true) {
+  const workers = Object.values(recognitionMap || {});
+  const enabled = workers.some(w => w.enabled);
+  const connected = workers.some(w => w.stream_connected);
+  let frames = 0, events = 0;
+  let modelError = null, lastError = null;
+  let allReady = workers.length > 0;
+  let maxLatency = 0;
+  
+  workers.forEach(w => {
+    frames += Number(w.frames_processed || 0);
+    events += Number(w.events_created || 0);
+    if (w.ai_latency_ms > maxLatency) maxLatency = w.ai_latency_ms;
+    if (w.model_error) modelError = w.model_error;
+    if (w.last_error) lastError = w.last_error;
+    if (!w.model_ready) allReady = false;
+  });
+
+  elements.aiToggle.checked = enabled;
+  elements.framesMetric.textContent = frames.toLocaleString("vi-VN");
+  elements.eventsMetric.textContent = events.toLocaleString("vi-VN");
+  elements.speedMetric.textContent = maxLatency > 0 ? `${Math.round(maxLatency)} ms` : "--";
+
+  elements.sideStatusDot.className = "status-dot";
+  if (!go2rtcOnline) {
+    elements.cameraStat.textContent = "Mất kết nối";
+    elements.cameraDetail.textContent = "go2rtc chưa sẵn sàng";
+    elements.aiStateTitle.textContent = "Đang chờ luồng camera";
+    elements.aiStateCopy.textContent = lastError || "Kiểm tra NVR và dịch vụ go2rtc.";
+    elements.sideStatusDot.classList.add("error");
+    elements.sideStatusTitle.textContent = "Ngoại tuyến";
+    elements.sideStatusCopy.textContent = "Không kết nối được go2rtc";
+    return;
+  }
+
+  elements.cameraStat.textContent = connected ? "Đang hoạt động" : "WebRTC sẵn sàng";
+  elements.cameraDetail.textContent = connected ? "RTSP + AI đã kết nối" : "go2rtc đang trực tuyến";
+  elements.sideStatusDot.classList.add("online");
+  elements.sideStatusTitle.textContent = "Hệ thống trực tuyến";
+  elements.sideStatusCopy.textContent = connected ? "AI đang phân tích" : "WebRTC đã sẵn sàng";
+
+  if (!enabled) {
+    elements.aiStateTitle.textContent = "Nhận diện đang tạm dừng";
+    elements.aiStateCopy.textContent = "Bật công tắc để tiếp tục phân tích luồng camera.";
+  } else if (modelError || lastError) {
+    elements.aiStateTitle.textContent = "AI đang tự khôi phục";
+    elements.aiStateCopy.textContent = modelError || lastError;
+  } else if (!allReady) {
+    elements.aiStateTitle.textContent = "Đang tải mô hình ONNX";
+    elements.aiStateCopy.textContent = "Lần đầu có thể mất vài phút; quá trình chỉ diễn ra một lần.";
+  } else if (connected) {
+    elements.aiStateTitle.textContent = "Đang nhận diện biển số";
+    elements.aiStateCopy.textContent = "FastALPR đang phân tích luồng chính và tự loại sự kiện trùng.";
+  } else {
+    elements.aiStateTitle.textContent = "Đang kết nối RTSP";
+    elements.aiStateCopy.textContent = "Hệ thống sẽ tự thử lại nếu đường truyền NVR gián đoạn.";
+  }
+}
+
+async function loadStats() {
+  const [stats, health] = await Promise.all([request("/api/stats"), request("/api/health")]);
+  elements.todayStat.textContent = Number(stats.today).toLocaleString("vi-VN");
+  elements.uniqueStat.textContent = Number(stats.unique_plates).toLocaleString("vi-VN");
+  elements.totalStat.textContent = Number(stats.total).toLocaleString("vi-VN");
+  renderRecognition(stats.recognition, health.go2rtc_online);
+}
+
+async function loadCameras() {
+  const data = await request("/api/cameras");
+  state.cameras = data.items || [];
+
+  // Populate camera filter dropdown
+  const prevVal = elements.cameraFilter.value;
+  elements.cameraFilter.innerHTML = '<option value="">Tất cả camera</option>';
+  state.cameras.forEach(cam => {
+    const opt = document.createElement("option");
+    opt.value = cam.name;
+    opt.textContent = `${cam.name} (${cam.location})`;
+    elements.cameraFilter.appendChild(opt);
+  });
+  elements.cameraFilter.value = prevVal;
+
+  elements.camerasContainer.innerHTML = state.cameras.map(cam => {
+    const isFile = cam.rtsp_url && cam.rtsp_url.startsWith('file://');
+    let videoStage = '';
+    
+    if (isFile) {
+      const fileName = cam.rtsp_url.split('/').pop();
+      videoStage = `<video src="/videos/${fileName}" autoplay loop muted playsinline style="width: 100%; height: 100%; object-fit: cover; border-radius: 8px;"></video>
+      <div class="video-overlay"><span>Upload</span><span>Looping</span></div>`;
+    } else {
+      const streamUrl = `/go2rtc/stream.html?src=${cam.id}&mode=webrtc,mse`;
+      videoStage = `<iframe id="frame-${cam.id}" src="${streamUrl}" title="Luồng camera WebRTC" allow="autoplay; fullscreen" loading="eager"></iframe>
+          <div class="video-overlay"><span>WebRTC</span><span>Độ trễ thấp</span></div>`;
+    }
+
+    const reloadUrl = isFile ? '' : `/go2rtc/stream.html?src=${cam.id}&mode=webrtc,mse`;
+
+    return `
+      <article class="panel live-panel">
+        <div class="panel-heading">
+          <div>
+            <span class="live-pill"><i></i> LIVE</span>
+            <h2 title="${escapeHtml(cam.rtsp_url)}">${escapeHtml(cam.name)}</h2>
+            <p>${escapeHtml(cam.location)}</p>
+          </div>
+          <div class="camera-actions">
+            <button class="secondary-button reload-stream-btn" data-url="${reloadUrl}" data-id="${cam.id}" type="button" title="Tải lại" ${isFile ? 'style="display:none;"' : ''}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.1 7A8 8 0 1 0 20 14h-2.1a6 6 0 1 1-.35-4H14v2h7V5h-2v2Z" /></svg>
+            </button>
+            <button class="secondary-button delete-camera-btn" data-id="${cam.id}" type="button" title="Xóa">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="video-stage">
+          ${videoStage}
+        </div>
+      </article>`;
+  }).join("");
+}
+
+async function refreshAll(showMessage = false) {
+  try {
+    await Promise.all([loadEvents(), loadStats()]);
+    if (showMessage) showToast("Đã cập nhật dữ liệu mới nhất.");
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+async function toggleRecognition() {
+  const desired = elements.aiToggle.checked;
+  elements.aiToggle.disabled = true;
+  try {
+    const status = await request(`/api/recognition/${desired ? "start" : "stop"}`, { method: "POST" });
+    renderRecognition(status, true);
+    showToast(desired ? "Đã bật nhận diện tự động." : "Đã tạm dừng nhận diện.");
+  } catch (error) {
+    elements.aiToggle.checked = !desired;
+    showToast(error.message, true);
+  } finally {
+    elements.aiToggle.disabled = false;
+  }
+}
+
+async function uploadImage(file) {
+  const form = new FormData();
+  form.append("file", file);
+  elements.uploadButton.disabled = true;
+  elements.uploadButton.textContent = "Đang nhận diện…";
+  try {
+    const result = await request("/api/recognize", { method: "POST", body: form });
+    const message = result.count
+      ? `Đã nhận diện và lưu ${result.count} biển số.`
+      : "Không tìm thấy biển số đạt ngưỡng tin cậy trong ảnh.";
+    showToast(message, result.count === 0);
+    state.offset = 0;
+    await refreshAll();
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    elements.uploadButton.disabled = false;
+    elements.uploadButton.innerHTML = `${icons.upload} Thử nhận diện từ ảnh`;
+    elements.uploadInput.value = "";
+  }
+}
+
+let searchTimer;
+elements.searchInput.addEventListener("input", () => {
+  window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => { state.offset = 0; loadEvents().catch((error) => showToast(error.message, true)); }, 350);
+});
+[elements.dateFrom, elements.dateTo, elements.cameraFilter, elements.vehicleTypeFilter].forEach((input) => input.addEventListener("change", () => {
+  state.offset = 0;
+  loadEvents().catch((error) => showToast(error.message, true));
+}));
+elements.clearFilter.addEventListener("click", () => {
+  elements.searchInput.value = "";
+  elements.dateFrom.value = "";
+  elements.dateTo.value = "";
+  elements.cameraFilter.value = "";
+  elements.vehicleTypeFilter.value = "";
+  state.offset = 0;
+  loadEvents().catch((error) => showToast(error.message, true));
+});
+elements.previousPage.addEventListener("click", () => {
+  state.offset = Math.max(0, state.offset - state.limit);
+  loadEvents().then(() => document.querySelector("#events").scrollIntoView()).catch((error) => showToast(error.message, true));
+});
+elements.nextPage.addEventListener("click", () => {
+  state.offset += state.limit;
+  loadEvents().then(() => document.querySelector("#events").scrollIntoView()).catch((error) => showToast(error.message, true));
+});
+elements.aiToggle.addEventListener("change", toggleRecognition);
+elements.refreshButton.addEventListener("click", () => refreshAll(true));
+elements.addCameraBtn.addEventListener("click", () => elements.cameraModal.showModal());
+
+let activeTab = "rtsp";
+const tabs = document.querySelectorAll(".tab-btn");
+tabs.forEach(tab => {
+  tab.addEventListener("click", () => {
+    tabs.forEach(t => t.classList.remove("active"));
+    tab.classList.add("active");
+    activeTab = tab.dataset.tab;
+    if (activeTab === "rtsp") {
+      elements.rtspInputGroup.style.display = "block";
+      elements.uploadInputGroup.style.display = "none";
+      elements.rtspUrlInput.required = true;
+      elements.videoFileInput.required = false;
+    } else {
+      elements.rtspInputGroup.style.display = "none";
+      elements.uploadInputGroup.style.display = "block";
+      elements.rtspUrlInput.required = false;
+      elements.videoFileInput.required = true;
+    }
+  });
+});
+
+elements.cameraForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const formData = new FormData(elements.cameraForm);
+  const name = formData.get("name");
+  const location = formData.get("location");
+  elements.submitBtn.disabled = true;
+  elements.submitBtn.textContent = "Đang xử lý...";
+  try {
+    let res;
+    if (activeTab === "rtsp") {
+      const rtspUrl = formData.get("rtsp_url");
+      res = await fetch("/api/cameras", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, location, rtsp_url: rtspUrl }),
+      });
+    } else {
+      const videoFile = formData.get("video_file");
+      if (!videoFile || videoFile.size === 0) {
+        throw new Error("Vui lòng chọn file video");
+      }
+      const uploadData = new FormData();
+      uploadData.append("name", name);
+      uploadData.append("location", location);
+      uploadData.append("video", videoFile);
+      res = await fetch("/api/cameras/upload", {
+        method: "POST",
+        body: uploadData,
+      });
+    }
+    if (res.ok) {
+      elements.cameraModal.close();
+      elements.cameraForm.reset();
+      showToast("Thêm camera thành công!");
+      refreshAll();
+    } else {
+      const error = await res.json();
+      alert("Lỗi: " + (error.detail || "Không thể thêm camera"));
+    }
+  } catch (err) {
+    alert("Lỗi kết nối: " + err.message);
+  } finally {
+    elements.submitBtn.disabled = false;
+    elements.submitBtn.textContent = "Lưu Camera";
+  }
+});
+
+elements.camerasContainer.addEventListener("click", async (e) => {
+  const deleteBtn = e.target.closest(".delete-camera-btn");
+  if (deleteBtn) {
+    if (!confirm("Bạn có chắc chắn muốn xóa camera này?")) return;
+    try {
+      await request(`/api/cameras/${deleteBtn.dataset.id}`, { method: "DELETE" });
+      showToast("Đã xóa camera");
+      await loadCameras();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+  const reloadBtn = e.target.closest(".reload-stream-btn");
+  if (reloadBtn) {
+    const frame = document.querySelector(`#frame-${reloadBtn.dataset.id}`);
+    if (frame) {
+      frame.src = "about:blank";
+      setTimeout(() => { frame.src = `${reloadBtn.dataset.url}&reload=${Date.now()}`; }, 120);
+    }
+  }
+});
+elements.uploadButton.addEventListener("click", () => elements.uploadInput.click());
+elements.uploadInput.addEventListener("change", () => {
+  if (elements.uploadInput.files[0]) uploadImage(elements.uploadInput.files[0]);
+});
+
+const observer = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (entry.isIntersecting) {
+      document.querySelectorAll("[data-nav]").forEach((item) => item.classList.toggle("active", item.dataset.nav === entry.target.id));
+    }
+  }
+}, { rootMargin: "-30% 0px -60%" });
+observer.observe(document.querySelector("#live"));
+observer.observe(document.querySelector("#events"));
+
+updateClock();
+window.setInterval(updateClock, 1000);
+Promise.all([loadCameras(), refreshAll()]).catch((error) => showToast(error.message, true));
+state.pollTimer = window.setInterval(() => refreshAll(), 5000);
+
+async function pollQueue() {
+  if (!state.cameras || state.cameras.length === 0) {
+    return;
+  }
+  try {
+    const promises = state.cameras.map(cam => request(`/api/cameras/${cam.id}/queue`).catch(() => ({items: []})));
+    const results = await Promise.all(promises);
+    
+    let allItems = [];
+    results.forEach((res, index) => {
+        if (res.items) {
+            res.items.forEach(item => {
+                item.camera_name = state.cameras[index].name;
+                allItems.push(item);
+            });
+        }
+    });
+    
+    allItems.sort((a, b) => new Date(b.queued_at) - new Date(a.queued_at));
+    allItems = allItems.slice(0, 16); // limit to top 16 recent items across all cameras
+
+    const container = document.querySelector("#queue-container");
+    const queueCount = document.querySelector("#queue-count");
+    const emptyState = document.querySelector("#queue-empty-state");
+    
+    if (allItems.length === 0) {
+      queueCount.textContent = "0 khung hình";
+      container.innerHTML = "";
+      emptyState.style.display = "flex";
+    } else {
+      queueCount.textContent = `${allItems.length} khung hình đang/đã xử lý`;
+      emptyState.style.display = "none";
+      
+      while (container.children.length > allItems.length) {
+          container.removeChild(container.lastChild);
+      }
+      while (container.children.length < allItems.length) {
+          const div = document.createElement('div');
+          div.style.cssText = "flex-shrink: 0; width: 100%; border-radius: 8px; overflow: hidden; background: #000; border: 1px solid #27272a; display: flex; flex-direction: column; position: relative;";
+          div.innerHTML = `
+            <img style="width: 100%; height: auto; display: block; aspect-ratio: 16/9; object-fit: cover;" />
+            <div class="badge-container"></div>
+            <div class="info-container" style="padding: 6px; font-size: 13px; text-align: center; background: #111827; font-weight: 500;">
+              <div class="cam-name" style="color: #fff; font-size: 11px; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div>
+              <span class="status-text"></span>
+            </div>
+          `;
+          container.appendChild(div);
+      }
+      
+      allItems.forEach((item, i) => {
+          const div = container.children[i];
+          const img = div.querySelector('img');
+          const badgeContainer = div.querySelector('.badge-container');
+          const camName = div.querySelector('.cam-name');
+          const statusText = div.querySelector('.status-text');
+          const infoContainer = div.querySelector('.info-container');
+          
+          const newSrc = `data:image/jpeg;base64,${item.thumbnail}`;
+          if (img.src !== newSrc) img.src = newSrc;
+          
+          let statusColor = "#a1a1aa";
+          if (item.status && item.status.includes("Hoàn thành")) statusColor = item.events_count > 0 ? "#4ade80" : "#60a5fa";
+          else if (item.status && item.status.includes("Đang phân tích")) statusColor = "#facc15";
+          
+          infoContainer.style.color = statusColor;
+          camName.textContent = `🎥 ${item.camera_name}`;
+          statusText.textContent = `${formatDateTime(item.queued_at).split(' ')[1] || item.queued_at} - ${item.status || "Đang chờ"}`;
+          
+          const badgeHtml = item.events_count > 0 ? `<div style="position:absolute;top:4px;right:4px;background:#16a34a;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:bold;">${item.events_count} biển số</div>` : "";
+          if (badgeContainer.innerHTML !== badgeHtml) badgeContainer.innerHTML = badgeHtml;
+      });
+    }
+  } catch (e) {
+  }
+}
+window.setInterval(pollQueue, 1000);
+
+// --- Lightbox / Zoom Logic ---
+const lightbox = document.getElementById("lightbox");
+const lightboxImg = document.getElementById("lightbox-img");
+let scale = 1;
+let translateX = 0;
+let translateY = 0;
+let isDragging = false;
+let startX, startY;
+
+function updateTransform() {
+  lightboxImg.style.transform = `translate(${translateX}px, ${translateY}px) scale(${scale})`;
+}
+
+function resetLightbox() {
+  scale = 1;
+  translateX = 0;
+  translateY = 0;
+  updateTransform();
+}
+
+document.addEventListener("click", (e) => {
+  // Open lightbox when clicking an event image
+  const eventImg = e.target.closest(".event-scene img");
+  if (eventImg) {
+    lightboxImg.src = eventImg.src;
+    resetLightbox();
+    lightbox.classList.add("show");
+  }
+  
+  // Close lightbox when clicking outside the image or on close button
+  if (e.target.closest(".lightbox-close") || (e.target === lightbox)) {
+    lightbox.classList.remove("show");
+  }
+});
+
+lightboxImg.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const zoomIntensity = 0.1;
+  const oldScale = scale;
+  scale += e.deltaY < 0 ? zoomIntensity : -zoomIntensity;
+  scale = Math.max(0.5, Math.min(scale, 10)); // limit scale
+  updateTransform();
+});
+
+lightboxImg.addEventListener("mousedown", (e) => {
+  isDragging = true;
+  startX = e.clientX - translateX;
+  startY = e.clientY - translateY;
+});
+
+document.addEventListener("mousemove", (e) => {
+  if (!isDragging) return;
+  translateX = e.clientX - startX;
+  translateY = e.clientY - startY;
+  updateTransform();
+});
+
+document.addEventListener("mouseup", () => {
+  isDragging = false;
+});
+
