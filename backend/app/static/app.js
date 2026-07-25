@@ -273,12 +273,8 @@ async function loadCameras() {
         <div class="video-stage">
           ${videoStage}
         </div>
-        <div class="timeline-container" id="timeline-${cam.id}" title="Biểu đồ hoạt động 24h qua"></div>
       </article>`;
   }).join("");
-  
-  // Also load timelines
-  setTimeout(loadTimelines, 100);
 }
 
 async function refreshAll(showMessage = false) {
@@ -671,47 +667,4 @@ document.getElementById('open-timeline-btn').addEventListener('click', async () 
     container.innerHTML = '<div style="color: #ef4444; text-align: center; padding: 20px;">Lỗi khi tải dữ liệu</div>';
   }
 });
-
-
-async function loadTimelines() {
-  if (!state.cameras || state.cameras.length === 0) return;
-  try {
-    const timelineData = await request('/api/cameras/timeline?hours=24');
-    for (const cam of state.cameras) {
-      const container = document.getElementById('timeline-' + cam.id);
-      if (!container) continue;
-      const logs = timelineData[cam.id] || [];
-      if (logs.length === 0) {
-        container.innerHTML = '<div class="timeline-segment status-offline" style="width:100%" title="No data"></div>';
-        continue;
-      }
-      let html = '';
-      const now = Date.now();
-      const start = now - 24 * 3600 * 1000;
-      let lastTime = start;
-      for (let i = 0; i < logs.length; i++) {
-        const log = logs[i];
-        const logTime = new Date(log.timestamp + 'Z').getTime(); // Ensure UTC
-        if (logTime <= start) continue;
-        
-        const duration = logTime - lastTime;
-        const percent = (duration / (24 * 3600 * 1000)) * 100;
-        
-        // Previous segment status
-        const prevStatus = i > 0 ? logs[i-1].status : 'offline';
-        html += <div class="timeline-segment status-" style="width:%" title=":  - "></div>;
-        lastTime = logTime;
-      }
-      // Current ongoing status to now
-      if (lastTime < now) {
-        const duration = now - lastTime;
-        const percent = (duration / (24 * 3600 * 1000)) * 100;
-        const lastStatus = logs[logs.length - 1].status;
-        html += <div class="timeline-segment status-" style="width:%" title=":  - Now"></div>;
-      }
-      container.innerHTML = html;
-    }
-  } catch(e) {}
-}
-window.setInterval(loadTimelines, 15000);
 

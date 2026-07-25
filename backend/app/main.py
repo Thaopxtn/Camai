@@ -414,19 +414,17 @@ def favicon() -> FileResponse:
     return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
 
 
+app.mount("/videos", StaticFiles(directory="/data/videos"), name="videos")
+app.mount("/media", StaticFiles(directory=settings.event_dir), name="media")
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+
+
 @app.get('/api/cameras/timeline')
 async def get_health_timeline(hours: int = 24):
     from datetime import datetime, timedelta, timezone
     date_from = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec='milliseconds')
     result = {}
     for cam_id in workers.keys():
-        result[cam_id] = database.get_camera_health_logs(cam_id, date_from)
+        result[cam_id] = database.get_health_timeline(cam_id, date_from)
     return result
-
-app.mount("/videos", StaticFiles(directory="/data/videos"), name="videos")
-app.mount("/media", StaticFiles(directory=settings.event_dir), name="media")
-app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
-
-
-
 

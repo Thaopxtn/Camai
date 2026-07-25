@@ -213,18 +213,3 @@ class EventDatabase:
             row = connection.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,)).fetchone()
             return dict(row) if row else None
 
-    def add_health_log(self, camera_id: str, status: str, timestamp: str) -> None:
-        with self._lock, self._connection() as connection:
-            connection.execute(
-                "INSERT INTO camera_health_logs (camera_id, status, timestamp) VALUES (?, ?, ?)",
-                (camera_id, status, timestamp)
-            )
-
-    def get_camera_health_logs(self, camera_id: str, since_timestamp: str) -> list[dict[str, Any]]:
-        with self._lock, self._connection() as connection:
-            rows = connection.execute(
-                "SELECT status, timestamp FROM camera_health_logs WHERE camera_id = ? AND timestamp >= ? ORDER BY timestamp ASC",
-                (camera_id, since_timestamp)
-            ).fetchall()
-            return [dict(row) for row in rows]
-
