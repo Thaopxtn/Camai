@@ -137,3 +137,19 @@ class LprEngine:
                 )
             )
         return predictions
+
+class YoloTrackerEngine:
+    def __init__(self, model_path: str):
+        self.model_path = model_path
+        self._model = None
+        self._lock = threading.Lock()
+
+    def track(self, frame: np.ndarray):
+        if self._model is None:
+            with self._lock:
+                if self._model is None:
+                    from ultralytics import YOLO
+                    self._model = YOLO(self.model_path)
+        results = self._model.track(frame, persist=True, tracker="bytetrack.yaml", verbose=False)
+        return results
+

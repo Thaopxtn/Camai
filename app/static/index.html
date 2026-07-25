@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="vi">
   <head>
     <meta charset="utf-8" />
@@ -85,12 +85,18 @@
 
         <section class="live-layout" id="live">
           <div class="cameras-wrapper" style="display: flex; flex-direction: column; gap: 16px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; padding-left: 10px;">
+            <div class="header" style="display: flex; justify-content: space-between; align-items: center; padding-left: 10px;">
               <h2 style="margin: 0; font-size: 20px;">Danh sách Camera</h2>
-              <button class="primary-button" id="add-camera-btn" type="button">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-7-7h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-                Thêm camera
-              </button>
+              <div style="display: flex; gap: 12px;">
+                <button class="secondary-button" id="open-timeline-btn" type="button" style="padding: 8px 16px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.05); color: white; cursor: pointer; display: flex; align-items: center; gap: 8px;">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3 3v18h18M7 14l4-4 4 4 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  Biểu đồ hoạt động
+                </button>
+                <button class="primary-button" id="add-camera-btn" type="button">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-7-7h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                  Thêm camera
+                </button>
+              </div>
             </div>
             <div id="cameras-container" class="cameras-container">
               <!-- Dynamically populated from /api/cameras -->
@@ -172,6 +178,20 @@
         </section>
       </section>
     </main>
+
+    <dialog id="timeline-modal" class="modal" style="width: 800px; max-width: 90vw;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+        <h3 style="margin: 0;">Biểu đồ Hoạt động (24h qua)</h3>
+        <button type="button" class="close-btn" onclick="document.getElementById('timeline-modal').close()">✕</button>
+      </div>
+      <div class="timeline-legend" style="display: flex; gap: 16px; margin-bottom: 20px; font-size: 13px; color: var(--text-secondary);">
+        <div style="display: flex; align-items: center; gap: 6px;"><div style="width: 12px; height: 12px; border-radius: 50%; background: #22c55e;"></div> Đang hoạt động</div>
+        <div style="display: flex; align-items: center; gap: 6px;"><div style="width: 12px; height: 12px; border-radius: 50%; background: #eab308;"></div> Mất AI (Lỗi/Tre)</div>
+        <div style="display: flex; align-items: center; gap: 6px;"><div style="width: 12px; height: 12px; border-radius: 50%; background: #ef4444;"></div> Mất tín hiệu Camera</div>
+      </div>
+      <div id="timeline-container" style="display: flex; flex-direction: column; gap: 24px; max-height: 60vh; overflow-y: auto;">
+      </div>
+    </dialog>
 
     <dialog id="camera-modal" class="modal">
       <form method="dialog" id="camera-form">

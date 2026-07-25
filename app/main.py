@@ -25,7 +25,7 @@ from .config import settings
 from .database import EventDatabase, CameraRecord
 from .lpr import LprEngine
 from .plates import normalize_plate
-from .worker import EventProcessor, RecognitionWorker
+from .worker import EventProcessor, RecognitionWorker, LATEST_TRACKING_DATA
 
 
 logging.basicConfig(
@@ -58,8 +58,33 @@ async def register_camera_to_go2rtc(camera_id: str, rtsp_url: str):
         except httpx.HTTPError:
             LOGGER.warning(f"Failed to register camera {camera_id} to go2rtc")
 
+async def health_monitor_loop():
+    last_status = {}
+    while True:
+        try:
+            for cam_id, worker in workers.items():
+                stat = worker.status()
+                now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+                cam_fps = stat["fps"]["cam"]
+                ai_fps = stat["fps"]["ai"]
+                
+                status = "online"
+                if cam_fps == 0:
+                    status = "offline"
+                elif ai_fps == 0:
+                    status = "no_ai"
+                    
+                # Only log if status changed or it's the first log
+                if last_status.get(cam_id) != status:
+                    database.add_health_log(cam_id, status, now)
+                    last_status[cam_id] = status
+        except Exception as e:
+            LOGGER.error(f"Health monitor error: {e}")
+        await asyncio.sleep(15)
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    monitor_task = asyncio.create_task(health_monitor_loop())
     cameras = database.list_cameras()
     for cam_dict in cameras:
         cam = CameraRecord(**cam_dict)
@@ -70,6 +95,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        monitor_task.cancel()
         for w in workers.values():
             w.stop()
         for p in ffmpeg_processes.values():
@@ -207,6 +233,25 @@ class CameraCreate(BaseModel):
     name: str
     location: str
     rtsp_url: str
+
+@app.post("/api/events/clear")
+def clear_events() -> dict:
+    database.clear_events()
+    return {"status": "ok"}
+
+@app.websocket("/api/cameras/{camera_id}/tracking")
+async def camera_tracking_ws(websocket: WebSocket, camera_id: str):
+    await websocket.accept()
+    last_ts = 0
+    try:
+        while True:
+            data = LATEST_TRACKING_DATA.get(camera_id)
+            if data and data["ts"] != last_ts:
+                last_ts = data["ts"]
+                await websocket.send_json(data)
+            await asyncio.sleep(0.05) # 20 Hz updates
+    except WebSocketDisconnect:
+        pass
 
 @app.get("/api/cameras")
 def get_cameras() -> dict:
@@ -369,6 +414,19 @@ def favicon() -> FileResponse:
     return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
 
 
+@app.get('/api/cameras/timeline')
+async def get_health_timeline(hours: int = 24):
+    from datetime import datetime, timedelta, timezone
+    date_from = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec='milliseconds')
+    result = {}
+    for cam_id in workers.keys():
+        result[cam_id] = database.get_camera_health_logs(cam_id, date_from)
+    return result
+
 app.mount("/videos", StaticFiles(directory="/data/videos"), name="videos")
 app.mount("/media", StaticFiles(directory=settings.event_dir), name="media")
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+
+
+
+
