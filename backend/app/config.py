@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     ai_min_detection_confidence: float = Field(default=0.35, ge=0.0, le=1.0)
     ai_event_cooldown_seconds: int = Field(default=12, ge=1, le=3600)
     ai_reconnect_seconds: int = Field(default=5, ge=1, le=120)
+    ai_yolo_model: str = Field(default="yolov8n.pt")
     upload_max_bytes: int = 10 * 1024 * 1024
 
     @property

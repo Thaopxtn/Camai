@@ -39,6 +39,7 @@ services:
       AI_MIN_DETECTION_CONFIDENCE: ${AI_MIN_DETECTION_CONFIDENCE:-0.35}
       AI_EVENT_COOLDOWN_SECONDS: ${AI_EVENT_COOLDOWN_SECONDS:-12}
       AI_RECONNECT_SECONDS: ${AI_RECONNECT_SECONDS:-5}
+      AI_YOLO_MODEL: ${AI_YOLO_MODEL:-yolov8n.pt}
     volumes:
       - ./data:/data
       - ./model-cache:/root/.cache

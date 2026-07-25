@@ -273,8 +273,12 @@ async function loadCameras() {
         <div class="video-stage">
           ${videoStage}
         </div>
+        <div class="timeline-container" id="timeline-${cam.id}" title="Biểu đồ hoạt động 24h qua"></div>
       </article>`;
   }).join("");
+  
+  // Also load timelines
+  setTimeout(loadTimelines, 100);
 }
 
 async function refreshAll(showMessage = false) {
@@ -600,4 +604,114 @@ document.addEventListener("mousemove", (e) => {
 document.addEventListener("mouseup", () => {
   isDragging = false;
 });
+
+document.getElementById('open-timeline-btn').addEventListener('click', async () => {
+  document.getElementById('timeline-modal').showModal();
+  const container = document.getElementById('timeline-container');
+  container.innerHTML = '<div style="text-align:center; padding: 40px; color: #9ca3af;">Đang tải dữ liệu...</div>';
+  try {
+    const res = await fetch('/api/cameras/timeline?hours=24');
+    const data = await res.json();
+    container.innerHTML = '';
+    for (const [camId, logs] of Object.entries(data)) {
+      const camConfig = CONFIG.cameras.find(c => c.id === camId) || { name: camId };
+      const section = document.createElement('div');
+      
+      let html = `<div style="margin-bottom: 8px; font-weight: 500;">${camConfig.name}</div>`;
+      
+      // Build timeline bar (simple representation)
+      html += `<div style="height: 12px; border-radius: 6px; background: #374151; display: flex; overflow: hidden; margin-bottom: 8px;">`;
+      
+      // If no logs, assume online (for visual)
+      if (logs.length === 0) {
+        html += `<div style="flex-grow: 1; background: #22c55e;"></div>`;
+      } else {
+        const now = new Date().getTime();
+        const start = now - 24 * 3600 * 1000;
+        let lastTime = start;
+        let lastStatus = 'online';
+        
+        for (const log of logs) {
+          const logTime = new Date(log.timestamp).getTime();
+          if (logTime < start) continue;
+          
+          const widthPct = Math.max(0, (logTime - lastTime) / (24 * 3600 * 1000)) * 100;
+          const color = lastStatus === 'online' ? '#22c55e' : (lastStatus === 'no_ai' ? '#eab308' : '#ef4444');
+          
+          html += `<div style="width: ${widthPct}%; background: ${color};"></div>`;
+          
+          lastTime = logTime;
+          lastStatus = log.status;
+        }
+        
+        // Fill to now
+        const finalWidth = Math.max(0, (now - lastTime) / (24 * 3600 * 1000)) * 100;
+        const color = lastStatus === 'online' ? '#22c55e' : (lastStatus === 'no_ai' ? '#eab308' : '#ef4444');
+        html += `<div style="width: ${finalWidth}%; background: ${color};"></div>`;
+      }
+      html += `</div>`;
+      
+      // Build text logs
+      html += `<div style="font-size: 12px; color: #9ca3af; display: flex; flex-direction: column; gap: 4px;">`;
+      if (logs.length === 0) {
+        html += `<div>Không có sự cố nào trong 24h qua.</div>`;
+      } else {
+        for (const log of logs.slice().reverse()) {
+          const timeStr = new Date(log.timestamp).toLocaleString('vi-VN');
+          const statusText = log.status === 'online' ? '<span style="color:#22c55e">Khôi phục hoạt động</span>' : (log.status === 'no_ai' ? '<span style="color:#eab308">Mất AI</span>' : '<span style="color:#ef4444">Mất tín hiệu</span>');
+          html += `<div>[${timeStr}] - ${statusText}</div>`;
+        }
+      }
+      html += `</div>`;
+      
+      section.innerHTML = html;
+      container.appendChild(section);
+    }
+  } catch (err) {
+    container.innerHTML = '<div style="color: #ef4444; text-align: center; padding: 20px;">Lỗi khi tải dữ liệu</div>';
+  }
+});
+
+
+async function loadTimelines() {
+  if (!state.cameras || state.cameras.length === 0) return;
+  try {
+    const timelineData = await request('/api/cameras/timeline?hours=24');
+    for (const cam of state.cameras) {
+      const container = document.getElementById('timeline-' + cam.id);
+      if (!container) continue;
+      const logs = timelineData[cam.id] || [];
+      if (logs.length === 0) {
+        container.innerHTML = '<div class="timeline-segment status-offline" style="width:100%" title="No data"></div>';
+        continue;
+      }
+      let html = '';
+      const now = Date.now();
+      const start = now - 24 * 3600 * 1000;
+      let lastTime = start;
+      for (let i = 0; i < logs.length; i++) {
+        const log = logs[i];
+        const logTime = new Date(log.timestamp + 'Z').getTime(); // Ensure UTC
+        if (logTime <= start) continue;
+        
+        const duration = logTime - lastTime;
+        const percent = (duration / (24 * 3600 * 1000)) * 100;
+        
+        // Previous segment status
+        const prevStatus = i > 0 ? logs[i-1].status : 'offline';
+        html += <div class="timeline-segment status-" style="width:%" title=":  - "></div>;
+        lastTime = logTime;
+      }
+      // Current ongoing status to now
+      if (lastTime < now) {
+        const duration = now - lastTime;
+        const percent = (duration / (24 * 3600 * 1000)) * 100;
+        const lastStatus = logs[logs.length - 1].status;
+        html += <div class="timeline-segment status-" style="width:%" title=":  - Now"></div>;
+      }
+      container.innerHTML = html;
+    }
+  } catch(e) {}
+}
+window.setInterval(loadTimelines, 15000);
 
