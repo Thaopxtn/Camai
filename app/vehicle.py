@@ -508,7 +508,7 @@ class UltralyticsVehicleDetector(VehicleDetector):
                 if self.half_precision and self._resolved_device != "cpu"
                 else 32
             ),
-            agnostic_nms=True,
+            agnostic_nms=False,
             verbose=False,
         )
 
@@ -766,6 +766,8 @@ class VehicleTracker:
                 frame_width,
                 frame_height,
             )
+            if box[2] - box[0] < 4 or box[3] - box[1] < 4:
+                continue
             track_code = f"V{track.track_id:04d}"
             snapshots.append(
                 {

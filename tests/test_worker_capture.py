@@ -211,3 +211,54 @@ class RecognitionWorkerCaptureTest(TestCase):
                 worker.status()["vehicle_provider"],
                 "CUDAExecutionProvider",
             )
+
+    def test_vehicle_tracking_keeps_boxes_through_configured_misses(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = SimpleNamespace(
+                data_dir=Path(directory),
+                ai_enabled=False,
+                ai_queue_max_items=2,
+                ai_resume_queue=False,
+                ai_reconnect_seconds=1,
+                vehicle_track_max_missed_frames=3,
+            )
+            processor = SimpleNamespace(engine=_FakeEngine())
+            camera = CameraRecord(
+                id="cam_vehicle_misses",
+                name="Vehicle camera",
+                location="Test",
+                rtsp_url="rtsp://nvr.example.invalid/private",
+            )
+            detector = _FakeVehicleDetector()
+            worker = RecognitionWorker(
+                settings,
+                processor,
+                camera,
+                detector,
+            )
+            frame = np.zeros((180, 320, 3), dtype=np.uint8)
+            detection = VehicleDetection(
+                box=(25, 20, 85, 60),
+                class_id=3,
+                category="Xe may",
+                score=0.88,
+            )
+
+            with patch.object(
+                detector,
+                "predict",
+                side_effect=[[detection], [], [], [], []],
+            ):
+                worker._detect_and_track_vehicles(frame)
+                for missed in range(1, 4):
+                    worker._detect_and_track_vehicles(frame)
+                    objects = LATEST_TRACKING_DATA[camera.id]["objects"]
+                    self.assertEqual(len(objects), 1)
+                    self.assertEqual(objects[0]["missed"], missed)
+                    self.assertTrue(objects[0]["predicted"])
+                worker._detect_and_track_vehicles(frame)
+
+            self.assertEqual(
+                LATEST_TRACKING_DATA[camera.id]["objects"],
+                [],
+            )

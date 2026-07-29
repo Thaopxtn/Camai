@@ -950,13 +950,6 @@ class RecognitionWorker:
                 tracked_vehicles=len(objects),
                 vehicle_last_error=error,
             )
-        objects = [
-            item
-            for item in objects
-            if int(item.get("missed", 0)) <= 1
-        ]
-        self._update_status(tracked_vehicles=len(objects))
-
         processed_at = time.time()
         LATEST_TRACKING_DATA[self.camera.id] = {
             "ts": processed_at,

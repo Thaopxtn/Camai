@@ -35,17 +35,17 @@ class Settings(BaseSettings):
         "/root/.cache/camai/yolo26s.pt"
     )
     vehicle_detection_confidence: float = Field(
-        default=0.12, ge=0.01, le=1.0
+        default=0.05, ge=0.01, le=1.0
     )
-    vehicle_nms_iou: float = Field(default=0.45, ge=0.1, le=0.9)
+    vehicle_nms_iou: float = Field(default=0.50, ge=0.1, le=0.9)
     vehicle_detection_image_size: int = Field(
-        default=960, ge=320, le=2560
+        default=1280, ge=320, le=2560
     )
     vehicle_max_detections: int = Field(
-        default=300, ge=1, le=3000
+        default=500, ge=1, le=3000
     )
     vehicle_half_precision: bool = True
-    vehicle_track_max_missed_frames: int = Field(default=3, ge=0, le=30)
+    vehicle_track_max_missed_frames: int = Field(default=4, ge=0, le=30)
     vehicle_tracking_video_lead_seconds: float = Field(
         default=0.45, ge=0.0, le=1.0
     )

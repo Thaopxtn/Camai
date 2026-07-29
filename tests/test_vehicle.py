@@ -135,6 +135,7 @@ class UltralyticsVehicleDetectorTest(TestCase):
         self.assertEqual(model.kwargs["conf"], 0.12)
         self.assertEqual(model.kwargs["quantize"], 16)
         self.assertEqual(model.kwargs["classes"], [1, 2, 3, 5, 7])
+        self.assertFalse(model.kwargs["agnostic_nms"])
         self.assertTrue(detector.ready)
 
     def test_model_load_error_is_reported_lazily(self) -> None:
@@ -183,6 +184,17 @@ class VehicleTrackerTest(TestCase):
         self.assertEqual(second_miss[0]["missed"], 2)
         self.assertEqual(second_miss[0]["track_id"], "V0001")
         self.assertEqual(expired, [])
+
+    def test_predicted_track_outside_frame_is_not_published(self) -> None:
+        tracker = VehicleTracker(max_missed_frames=3)
+        tracker.update([_detection((50, 20, 80, 60))], 100, 180)
+        tracker.update([_detection((75, 20, 100, 60))], 100, 180)
+
+        tracker.update([], 100, 180)
+        tracker.update([], 100, 180)
+        predicted = tracker.update([], 100, 180)
+
+        self.assertEqual(predicted, [])
 
     def test_two_nearby_vehicles_keep_distinct_ids(self) -> None:
         tracker = VehicleTracker(max_missed_frames=1)
