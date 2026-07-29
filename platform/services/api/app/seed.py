@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
-from .models import AIModel, Camera, Nvr, Permission, Role, Stream, User
+from .models import AIModel, Camera, Nvr, Permission, Role, Setting, Stream, User
 from .security import encrypt_secret, hash_password
 
 
@@ -48,6 +48,19 @@ async def seed_database(session: AsyncSession) -> None:
                 roles=[admin_role],
             )
             session.add(admin)
+
+    if await session.scalar(select(Setting).where(Setting.key == "ai_config")) is None:
+        session.add(Setting(
+            key="ai_config",
+            value={
+                "confidence": 0.35,
+                "iou": 0.5,
+                "ocr_threshold": 0.62,
+                "tracker": "botsort",
+                "runtime": "pytorch",
+                "device": "cpu"
+            }
+        ))
 
     for size in ("n", "s", "m", "l", "x"):
         name = f"yolo11{size}"

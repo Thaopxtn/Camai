@@ -19,9 +19,9 @@ export function proxy(request: NextRequest) {
   ].join("; ");
   const headers = new Headers(request.headers);
   headers.set("x-nonce", nonce);
-  headers.set("Content-Security-Policy", csp);
+  // headers.set("Content-Security-Policy", csp);
   const response = NextResponse.next({request: {headers}});
-  response.headers.set("Content-Security-Policy", csp);
+  // response.headers.set("Content-Security-Policy", csp);
   response.headers.set("X-Content-Type-Options", "nosniff");
   response.headers.set("Referrer-Policy", "same-origin");
   response.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)");

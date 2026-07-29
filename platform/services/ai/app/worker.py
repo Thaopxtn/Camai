@@ -27,17 +27,18 @@ def clip_box(box: tuple[int, int, int, int], frame: np.ndarray) -> tuple[int, in
 
 
 class CameraWorker:
-    def __init__(self, camera: dict) -> None:
+    def __init__(self, camera: dict, ai_config: dict) -> None:
         self.camera = camera
+        self.ai_config = ai_config
         detector_args = dict(
-            device=settings.ai_device,
-            confidence=settings.ai_confidence,
-            iou=settings.ai_iou,
-            tracker=settings.ai_tracker,
+            device=ai_config.get("device", settings.ai_device),
+            confidence=ai_config.get("confidence", settings.ai_confidence),
+            iou=ai_config.get("iou", settings.ai_iou),
+            tracker=ai_config.get("tracker", settings.ai_tracker),
         )
-        self.vehicle_detector = UltralyticsDetector(settings.ai_model, **detector_args)
-        self.plate_detector = optional_detector(settings.ai_plate_model, **detector_args)
-        self.ocr = OcrEngine(settings.ai_ocr_engine, settings.ai_ocr_threshold)
+        self.vehicle_detector = UltralyticsDetector(ai_config.get("model", settings.ai_model), **detector_args)
+        self.plate_detector = optional_detector(ai_config.get("plate_model", settings.ai_plate_model), **detector_args)
+        self.ocr = OcrEngine(ai_config.get("ocr_engine", settings.ai_ocr_engine), ai_config.get("ocr_threshold", settings.ai_ocr_threshold))
         self.last_seen: dict[str, float] = {}
 
     def _save_snapshots(self, frame: np.ndarray, plate_crop: np.ndarray, occurred: datetime) -> tuple[str, str]:
@@ -77,7 +78,7 @@ class CameraWorker:
             for plate_crop in self._plate_candidates(frame, detection.box):
                 raw_text, ocr_score = self.ocr.recognize(enhance_plate(plate_crop))
                 plate = classify_plate(raw_text)
-                if not plate.valid or ocr_score < settings.ai_ocr_threshold:
+                if not plate.valid or ocr_score < self.ai_config.get("ocr_threshold", settings.ai_ocr_threshold):
                     continue
                 dedupe_key = f"{self.camera['id']}:{plate.text}"
                 now = time.monotonic()
@@ -100,6 +101,7 @@ class CameraWorker:
                     "plate_text": plate.text,
                     "raw_plate_text": raw_text,
                     "plate_type": plate.plate_type,
+                    "province_name": plate.province_name,
                     "plate_color": "unknown",
                     "detection_confidence": detection.confidence,
                     "ocr_score": ocr_score,

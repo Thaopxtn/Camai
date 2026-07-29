@@ -134,6 +134,7 @@ class Plate(UUIDMixin, Base):
     plate_type: Mapped[str] = mapped_column(String(32), default="unknown", index=True)
     plate_color: Mapped[str] = mapped_column(String(24), default="unknown")
     province_code: Mapped[str] = mapped_column(String(4), default="", index=True)
+    province_name: Mapped[str] = mapped_column(String(64), default="")
     confidence: Mapped[float] = mapped_column(Float, default=0)
     ocr_score: Mapped[float] = mapped_column(Float, default=0)
     __table_args__ = (Index("ix_plate_text_created", "normalized_text", "created_at"),)

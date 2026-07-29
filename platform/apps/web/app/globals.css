@@ -127,3 +127,14 @@ tr:hover td { background: rgb(64 224 182 / 3%); }
 @media (max-width: 1250px) { .metrics { grid-template-columns: repeat(3, 1fr); } .event-grid { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 900px) { .console, .console.collapsed { grid-template-columns: 78px 1fr; } .sidebar .brand-copy, .sidebar .nav-label { display: none; } .event-grid { grid-template-columns: repeat(2, 1fr); } .split { grid-template-columns: 1fr; } .filters { grid-template-columns: 1fr 1fr; } .form-grid { grid-template-columns: 1fr 1fr; } .channel-grid { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 640px) { .page { padding: 16px; } .topbar { padding: 0 14px; } .metrics { grid-template-columns: repeat(2, 1fr); } .event-grid { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; flex-direction: column; } .filters, .form-grid, .channel-grid { grid-template-columns: 1fr; } .status-pill, .user-chip span { display: none; } }
+
+.modal-overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 60%); backdrop-filter: blur(4px); z-index: 100; display: grid; place-items: center; padding: 20px; overflow-y: auto; }
+.modal-content { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 20px 40px rgb(0 0 0 / 50%); width: 100%; max-width: 680px; position: relative; }
+.modal-content.large { max-width: 960px; }
+.modal-header { padding: 16px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; }
+.modal-body { padding: 20px; max-height: 70vh; overflow-y: auto; }
+.modal-footer { padding: 16px 20px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 10px; background: var(--panel-2); border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; }
+.checkbox { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+.nvr-card { border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2); overflow: hidden; margin-bottom: 20px; }
+.nvr-card-header { padding: 16px 20px; background: linear-gradient(90deg, var(--panel), var(--panel-2)); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+.nvr-card-body { padding: 0; overflow-x: auto; }

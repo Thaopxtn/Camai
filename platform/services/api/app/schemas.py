@@ -63,6 +63,25 @@ class CameraCreate(StrictModel):
     source_type: Literal["nvr", "rtsp", "rtmp", "http", "onvif", "usb"] = "nvr"
     stream_key: str = Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_-]+$")
     ai_enabled: bool = True
+    quality: Literal["high", "sub"] = "high"
+
+
+class CameraUpdate(StrictModel):
+    name: str | None = Field(default=None, min_length=2, max_length=160)
+    location: str | None = Field(default=None, max_length=255)
+    ai_enabled: bool | None = None
+    quality: Literal["high", "sub"] | None = None
+
+
+class NvrUpdate(StrictModel):
+    name: str | None = Field(default=None, min_length=2, max_length=160)
+    vendor: Literal["dahua", "hikvision", "kbvision", "unv", "vantech", "hanwha", "axis", "onvif"] | None = None
+    host: str | None = Field(default=None, min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._:-]+$")
+    http_port: int | None = Field(default=None, ge=1, le=65535)
+    tcp_port: int | None = Field(default=None, ge=1, le=65535)
+    rtsp_port: int | None = Field(default=None, ge=1, le=65535)
+    username: str | None = Field(default=None, min_length=1, max_length=128)
+    password: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class CameraPublic(StrictModel):
@@ -81,6 +100,7 @@ class CameraPublic(StrictModel):
     latitude: float | None
     longitude: float | None
     live_url: str
+    quality: str | None = None
 
 
 class EventIngest(StrictModel):

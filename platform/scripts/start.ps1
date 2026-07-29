@@ -14,5 +14,5 @@ if ($WithAI) { $argsList += @('--profile', 'ai') }
 if ($WithMonitoring) { $argsList += @('--profile', 'monitoring') }
 $argsList += @('up', '-d', '--build')
 & docker @argsList
-if ($LASTEXITCODE -ne 0) { throw 'Không thể khởi động CamAI V2.' }
+if ($LASTEXITCODE -ne 0) { throw 'Could not start CamAI V2.' }
 Write-Host 'CamAI V2: http://127.0.0.1:8090'

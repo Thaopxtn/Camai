@@ -1,7 +1,7 @@
 "use client";
 
-import {FormEvent, useState} from "react";
-import {useQuery} from "@tanstack/react-query";
+import {FormEvent, useState, useEffect} from "react";
+import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Download, Filter, Search} from "lucide-react";
 import {api} from "@/lib/api";
 import type {Camera, EventPage} from "@/lib/types";
@@ -17,7 +17,29 @@ export default function EventsPage() {
   if (filters.camera) query.set("camera_id", filters.camera);
   if (filters.type) query.set("vehicle_type", filters.type);
   if (filters.color) query.set("vehicle_color", filters.color);
-  const events = useQuery({queryKey: ["events", filters], queryFn: () => api<EventPage>(`/api/v1/events?${query}`), refetchInterval: 8_000});
+  const queryClient = useQueryClient();
+    useEffect(() => {
+    const wsUrl = process.env.NODE_ENV === "production" ? `wss://${window.location.host}/api/v1/ws/events` : `ws://127.0.0.1:8000/api/v1/ws/events`;
+    const ws = new WebSocket(wsUrl);
+    ws.onmessage = (msg) => {
+      try {
+        const data = JSON.parse(msg.data);
+        if (data.type === "event.created") {
+          // Ideally update the react-query cache
+          queryClient.setQueryData(["events", filters], (old: any) => {
+            if (!old) return old;
+            return {
+              ...old,
+              items: [data.data, ...old.items],
+              total: old.total + 1
+            };
+          });
+        }
+      } catch (e) {}
+    };
+    return () => ws.close();
+  }, [filters]);
+  const events = useQuery({queryKey: ["events", filters], queryFn: () => api<EventPage>(`/api/v1/events?${query}`), refetchInterval: false});
   function submit(event: FormEvent) {event.preventDefault(); setFilters({...draft});}
   return <main className="page">
     <PageHeading eyebrow="ANPR / LPR" title="Sự kiện biển số" subtitle="Thẻ sự kiện metadata-only với ảnh xe, ảnh biển số và đường dẫn playback NVR" actions={<button className="button"><Download size={15}/> Xuất dữ liệu</button>}/>

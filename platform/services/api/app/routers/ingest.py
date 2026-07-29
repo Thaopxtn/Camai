@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..database import get_session
-from ..models import Camera, Event, Plate, Playback, Snapshot, Vehicle
+from ..models import Camera, Event, Plate, Playback, Setting, Snapshot, Vehicle
 from ..realtime import event_hub
 from ..schemas import EventIngest, EventPublic
 from .events import event_public, match_watchlist
@@ -62,6 +62,25 @@ async def camera_inventory(session: Annotated[AsyncSession, Depends(get_session)
     } for camera in cameras]
 
 
+@router.get("/config", dependencies=[Depends(require_ai_token)])
+async def get_ai_config(session: Annotated[AsyncSession, Depends(get_session)]) -> dict:
+    from sqlalchemy import select
+    setting = await session.scalar(select(Setting).where(Setting.key == "ai_config"))
+    if not setting or not setting.value:
+        return {
+            "confidence": 0.35,
+            "iou": 0.5,
+            "ocr_threshold": 0.62,
+            "tracker": "botsort",
+            "runtime": "pytorch",
+            "device": "cpu",
+            "model": "yolo11n.pt",
+            "plate_model": "/models/license-plate.onnx",
+            "ocr_engine": "paddle"
+        }
+    return setting.value
+
+
 @router.post("/events", response_model=EventPublic, status_code=201, dependencies=[Depends(require_ai_token)])
 async def ingest_event(payload: EventIngest, session: Annotated[AsyncSession, Depends(get_session)]) -> EventPublic:
     camera = await session.get(Camera, payload.camera_id)
@@ -86,6 +105,7 @@ async def ingest_event(payload: EventIngest, session: Annotated[AsyncSession, De
             plate_type=payload.plate_type,
             plate_color=payload.plate_color,
             province_code=payload.plate_text[:2] if payload.plate_text[:2].isdigit() else "",
+            province_name=payload.province_name or "",
             confidence=payload.detection_confidence,
             ocr_score=payload.ocr_score,
         )

@@ -18,3 +18,12 @@ platform/.venv-api/
 platform/.venv-ai/
 
 tmp/
+
+.playwright-cli/
+*.tsbuildinfo
+platform/apps/web/playwright-report/
+platform/apps/web/test-results/
+platform/debug_browser.py
+platform/debug_discover.py
+platform/live.html
+platform/response.html

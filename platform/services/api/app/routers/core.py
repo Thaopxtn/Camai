@@ -16,9 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..audit import write_audit
 from ..database import get_session
 from ..models import AIModel, Camera, Event, Nvr, Plate, Stream, User, Vehicle
-from ..nvr_discovery import discover_channels
+from ..nvr_discovery import discover_channels, probe_nvr_cameras
 from ..playback import nvr_live_source, register_go2rtc_stream
-from ..schemas import AIModelPublic, CameraCreate, CameraPublic, NvrCreate, NvrPublic, OverviewPublic
+from ..schemas import AIModelPublic, CameraCreate, CameraPublic, CameraUpdate, NvrCreate, NvrPublic, NvrUpdate, OverviewPublic
 from ..security import encrypt_secret, get_current_user, require_permissions, verify_csrf
 
 
@@ -102,6 +102,58 @@ async def create_nvr(
     )
 
 
+@router.put("/nvrs/{nvr_id}", response_model=NvrPublic, dependencies=[Depends(verify_csrf)])
+async def update_nvr(
+    nvr_id: uuid.UUID,
+    payload: NvrUpdate,
+    request: Request,
+    user: Annotated[User, Depends(require_permissions("infrastructure:manage"))],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> NvrPublic:
+    nvr = await session.get(Nvr, nvr_id)
+    if not nvr:
+        raise HTTPException(status_code=404, detail="Không tìm thấy NVR")
+    if payload.host is not None or payload.rtsp_port is not None:
+        host = payload.host if payload.host is not None else nvr.host
+        rtsp_port = payload.rtsp_port if payload.rtsp_port is not None else nvr.rtsp_port
+        existing = await session.scalar(select(Nvr).where(Nvr.id != nvr_id, Nvr.host == host, Nvr.rtsp_port == rtsp_port))
+        if existing:
+            raise HTTPException(status_code=409, detail="NVR với Host và RTSP Port này đã tồn tại")
+    
+    updates = payload.model_dump(exclude_unset=True)
+    if "username" in updates:
+        nvr.username_encrypted = encrypt_secret(updates.pop("username"))
+    if "password" in updates:
+        nvr.password_encrypted = encrypt_secret(updates.pop("password"))
+    for k, v in updates.items():
+        setattr(nvr, k, v)
+        
+    await write_audit(session, request, user, "nvr.update", "nvr", str(nvr.id))
+    await session.commit()
+    
+    count = await session.scalar(select(func.count(Camera.id)).where(Camera.nvr_id == nvr.id)) or 0
+    return NvrPublic(
+        id=nvr.id, name=nvr.name, vendor=nvr.vendor, host=nvr.host,
+        http_port=nvr.http_port, tcp_port=nvr.tcp_port, rtsp_port=nvr.rtsp_port,
+        status=nvr.status, last_seen_at=nvr.last_seen_at, camera_count=count,
+    )
+
+
+@router.delete("/nvrs/{nvr_id}", status_code=204, dependencies=[Depends(verify_csrf)])
+async def delete_nvr(
+    nvr_id: uuid.UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_permissions("infrastructure:manage"))],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    nvr = await session.get(Nvr, nvr_id)
+    if not nvr:
+        raise HTTPException(status_code=404, detail="Không tìm thấy NVR")
+    await session.delete(nvr)
+    await write_audit(session, request, user, "nvr.delete", "nvr", str(nvr.id))
+    await session.commit()
+
+
 @router.post("/nvrs/{nvr_id}/probe", dependencies=[Depends(verify_csrf)])
 async def probe_nvr(
     nvr_id: uuid.UUID,
@@ -122,7 +174,33 @@ async def probe_nvr(
         nvr.status = "offline"
     await write_audit(session, request, user, "nvr.probe", "nvr", str(nvr.id), {"status": nvr.status})
     await session.commit()
-    return {"id": nvr.id, "status": nvr.status, "rtsp_port": nvr.rtsp_port}
+    return {"id": str(nvr.id), "status": nvr.status, "rtsp_port": nvr.rtsp_port}
+
+
+@router.post("/nvrs/{nvr_id}/probe-cameras", dependencies=[Depends(verify_csrf)])
+async def probe_cameras(
+    nvr_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict[str, str]:
+    nvr = await session.get(Nvr, nvr_id)
+    if not nvr:
+        raise HTTPException(status_code=404, detail="Không tìm thấy NVR")
+    cameras = (await session.scalars(select(Camera).where(Camera.nvr_id == nvr_id))).all()
+    if not cameras:
+        return {}
+    
+    channels = [c.channel for c in cameras]
+    try:
+        status_map = await probe_nvr_cameras(nvr, channels)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Lỗi khi kết nối NVR: {exc}")
+        
+    for camera in cameras:
+        if camera.channel in status_map:
+            camera.status = status_map[camera.channel]
+            
+    await session.commit()
+    return {str(c.id): c.status for c in cameras}
 
 
 @router.post("/nvrs/{nvr_id}/discover", dependencies=[Depends(verify_csrf)])
@@ -140,6 +218,8 @@ async def discover_nvr_channels(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
+        import logging
+        logging.error("Discovery error: ", exc_info=True)
         raise HTTPException(status_code=502, detail="Không thể đọc danh sách kênh từ NVR") from exc
     await write_audit(session, request, user, "nvr.discover", "nvr", str(nvr.id), {"channel_count": len(channels)})
     await session.commit()
@@ -153,6 +233,7 @@ def camera_public(camera: Camera) -> CameraPublic:
         status=camera.status, enabled=camera.enabled, ai_enabled=camera.ai_enabled,
         fps=camera.fps, ai_fps=camera.ai_fps, latitude=camera.latitude, longitude=camera.longitude,
         live_url=f"/go2rtc/stream.html?src={camera.stream_key}&mode=webrtc,mse,hls&background=true",
+        quality=camera.settings.get("quality") if camera.settings else "high",
     )
 
 
@@ -184,13 +265,15 @@ async def create_camera(
     source = None
     if nvr:
         try:
-            source = nvr_live_source(nvr, payload.channel)
+            subtype = 0 if payload.quality == "high" else 1
+            source = nvr_live_source(nvr, payload.channel, subtype=subtype)
             await register_go2rtc_stream(payload.stream_key, source)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail="Không thể đăng ký luồng camera trên go2rtc") from exc
-    camera = Camera(**payload.model_dump(), status="unknown")
+    camera_data = payload.model_dump(exclude={"quality"})
+    camera = Camera(**camera_data, settings={"quality": payload.quality}, status="unknown")
     session.add(camera)
     await session.flush()
     if source:
@@ -204,6 +287,48 @@ async def create_camera(
     await write_audit(session, request, user, "camera.create", "camera", str(camera.id))
     await session.commit()
     return camera_public(camera)
+
+
+@router.put("/cameras/{camera_id}", response_model=CameraPublic, dependencies=[Depends(verify_csrf)])
+async def update_camera(
+    camera_id: uuid.UUID,
+    payload: CameraUpdate,
+    request: Request,
+    user: Annotated[User, Depends(require_permissions("infrastructure:manage"))],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> CameraPublic:
+    camera = await session.get(Camera, camera_id)
+    if not camera:
+        raise HTTPException(status_code=404, detail="Không tìm thấy Camera")
+    
+    updates = payload.model_dump(exclude_unset=True)
+    if "quality" in updates:
+        quality = updates.pop("quality")
+        settings = camera.settings.copy() if camera.settings else {}
+        settings["quality"] = quality
+        camera.settings = settings
+    
+    for k, v in updates.items():
+        setattr(camera, k, v)
+        
+    await write_audit(session, request, user, "camera.update", "camera", str(camera.id))
+    await session.commit()
+    return camera_public(camera)
+
+
+@router.delete("/cameras/{camera_id}", status_code=204, dependencies=[Depends(verify_csrf)])
+async def delete_camera(
+    camera_id: uuid.UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_permissions("infrastructure:manage"))],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    camera = await session.get(Camera, camera_id)
+    if not camera:
+        raise HTTPException(status_code=404, detail="Không tìm thấy Camera")
+    await session.delete(camera)
+    await write_audit(session, request, user, "camera.delete", "camera", str(camera.id))
+    await session.commit()
 
 
 @router.get("/ai-models", response_model=list[AIModelPublic])

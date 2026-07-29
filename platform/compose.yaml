@@ -11,7 +11,7 @@ x-api-env: &api-env
   BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-admin@camai.vn}
   BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD}
   SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
-  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,camai.local}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,camai.local,api,web,gateway}
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8090,http://127.0.0.1:8090}
   GO2RTC_URL: http://go2rtc:1984/go2rtc
   EVENT_DATA_DIR: /data/events
@@ -68,7 +68,7 @@ services:
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
-      timeout: 5s
+      timeout: 20s
       retries: 20
     networks: [camai]
 
@@ -77,10 +77,10 @@ services:
       context: ../go2rtc
     restart: unless-stopped
     environment:
-      NVR_HOST: ${NVR_HOST}
+      NVR_HOST: ${NVR_HOST:-127.0.0.1}
       NVR_RTSP_PORT: ${NVR_RTSP_PORT:-554}
-      NVR_USERNAME: ${NVR_USERNAME}
-      NVR_PASSWORD: ${NVR_PASSWORD}
+      NVR_USERNAME: ${NVR_USERNAME:-admin}
+      NVR_PASSWORD: ${NVR_PASSWORD:-admin}
       NVR_CHANNEL: ${NVR_CHANNEL:-1}
       NVR_LIVE_SUBTYPE: ${NVR_LIVE_SUBTYPE:-1}
       NVR_AI_SUBTYPE: ${NVR_AI_SUBTYPE:-0}
@@ -96,6 +96,7 @@ services:
     restart: unless-stopped
     environment: *api-env
     volumes:
+      - ./services/api/app:/app/app
       - event-data:/data/events
     depends_on:
       postgres: {condition: service_healthy}
@@ -115,6 +116,8 @@ services:
     restart: unless-stopped
     command: ["celery", "-A", "app.tasks:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
     environment: *api-env
+    volumes:
+      - ./services/api/app:/app/app
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -122,7 +125,6 @@ services:
     networks: [camai]
 
   ai-worker:
-    profiles: ["ai"]
     build:
       context: ./services/ai
       args:
@@ -140,6 +142,7 @@ services:
       AI_PLATE_MODEL: ${AI_PLATE_MODEL:-/models/license-plate.onnx}
       AI_FPS: ${AI_FPS:-3}
     volumes:
+      - ./services/ai/app:/app/app
       - ./models:/models
       - event-data:/data/events
       - ai-cache:/root/.cache
@@ -154,6 +157,10 @@ services:
     environment:
       NODE_ENV: production
       NEXT_TELEMETRY_DISABLED: "1"
+    volumes:
+      - ./apps/web/app:/app/app
+      - ./apps/web/components:/app/components
+      - ./apps/web/lib:/app/lib
     depends_on:
       api: {condition: service_healthy}
     networks: [camai]
