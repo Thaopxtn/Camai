@@ -23,11 +23,54 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Docker Desktop is not running. Start it and try again.'
 }
 
-$composeArgs = @('compose', 'up', '-d')
+$vehicleModelDirectory = Join-Path $projectDir 'model-cache\camai'
+$vehicleModelPath = Join-Path $vehicleModelDirectory 'yolox_s.onnx'
+$vehicleModelSha256 = 'C5C2D13E59AE883E6AF3B45DAEA64AF4833A4951C92D116EC270D9DDBE998063'
+if (-not (Test-Path -LiteralPath $vehicleModelPath)) {
+    New-Item -ItemType Directory -Path $vehicleModelDirectory -Force | Out-Null
+    $temporaryModelPath = "$vehicleModelPath.download"
+    Write-Host 'Downloading the Apache-2.0 YOLOX-S vehicle model...' -ForegroundColor Cyan
+    Invoke-WebRequest `
+        -Uri 'https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx' `
+        -OutFile $temporaryModelPath `
+        -TimeoutSec 240
+    $downloadedHash = (
+        Get-FileHash -Algorithm SHA256 -LiteralPath $temporaryModelPath
+    ).Hash
+    if ($downloadedHash -ne $vehicleModelSha256) {
+        Remove-Item -LiteralPath $temporaryModelPath -ErrorAction SilentlyContinue
+        throw 'Downloaded YOLOX-S model failed SHA-256 verification.'
+    }
+    Move-Item `
+        -LiteralPath $temporaryModelPath `
+        -Destination $vehicleModelPath
+}
+
+$baseCompose = Join-Path $projectDir 'docker-compose.yml'
+$gpuCompose = Join-Path $projectDir 'docker-compose.gpu.yml'
+$composeArgs = @('compose', '-f', $baseCompose)
+$gpuAvailable = $false
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+    & nvidia-smi -L *> $null
+    if ($LASTEXITCODE -eq 0) {
+        $dockerRuntimes = & docker info --format '{{json .Runtimes}}' 2>$null
+        $gpuAvailable = (
+            $LASTEXITCODE -eq 0 -and
+            $dockerRuntimes -match '"nvidia"'
+        )
+    }
+}
+
+if ($gpuAvailable) {
+    $composeArgs += @('-f', $gpuCompose)
+    Write-Host 'NVIDIA GPU detected; enabling ONNX Runtime CUDA.' -ForegroundColor Green
+} else {
+    Write-Host 'NVIDIA container runtime unavailable; using CPU fallback.' -ForegroundColor Yellow
+}
+
+$composeArgs += @('up', '-d', '--remove-orphans')
 if ($Rebuild) {
     $composeArgs += '--build'
-} else {
-    $composeArgs += @('--build', '--remove-orphans')
 }
 
 Push-Location $projectDir

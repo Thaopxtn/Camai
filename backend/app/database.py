@@ -178,6 +178,46 @@ class EventDatabase:
             "unique_plates": int(row["unique_plates"] or 0),
         }
 
+    def clear_events(self) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute("DELETE FROM events")
+
+    def add_health_log(
+        self,
+        camera_id: str,
+        status: str,
+        timestamp: str,
+    ) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO camera_health_logs (camera_id, timestamp, status)
+                VALUES (:camera_id, :timestamp, :status)
+                """,
+                {
+                    "camera_id": camera_id,
+                    "timestamp": timestamp,
+                    "status": status,
+                },
+            )
+
+    def get_health_timeline(
+        self,
+        camera_id: str,
+        date_from: str,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT timestamp, status
+                FROM camera_health_logs
+                WHERE camera_id = :camera_id AND timestamp >= :date_from
+                ORDER BY timestamp ASC, id ASC
+                """,
+                {"camera_id": camera_id, "date_from": date_from},
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def latest_for_plate(self, plate: str) -> dict[str, Any] | None:
         with self._lock, self._connection() as connection:
             row = connection.execute(

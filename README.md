@@ -144,3 +144,40 @@ Nếu video đen nhưng AI vẫn hoạt động, nguyên nhân thường là cod
 Bản này là MVP vận hành cục bộ. Trước khi dùng cho kiểm soát ra/vào hoặc nghiệp vụ cần độ chính xác cao, nên thu thập ảnh tại đúng vị trí lắp camera, đánh giá precision/recall theo ngày–đêm, tinh chỉnh vùng quan tâm (ROI), threshold và fine-tune model bằng biển số Việt Nam tại hiện trường.
 
 Nguồn kỹ thuật chính: [go2rtc](https://github.com/AlexxIT/go2rtc), [FastALPR](https://github.com/ankandrew/fast-alpr), [OpenCV](https://docs.opencv.org/), [FFmpeg](https://ffmpeg.org/documentation.html).
+
+## GPU, queue và benchmark video
+
+`scripts/start.ps1` tự kiểm tra cả GPU NVIDIA trên Windows và NVIDIA
+container runtime trong Docker Desktop. Khi cả hai sẵn sàng, script tự ghép
+`docker-compose.gpu.yml`; nếu không, ONNX Runtime tự chạy CPU.
+
+Các thiết lập mặc định của root MVP ưu tiên ít bỏ sót:
+
+```dotenv
+AI_DEVICE=auto
+AI_FPS=2
+AI_FULL_SCAN_INTERVAL_SECONDS=2
+AI_MOTION_MIN_AREA_RATIO=0.001
+AI_TRACK_TIMEOUT_SECONDS=1.5
+AI_RESUME_QUEUE=true
+AI_QUEUE_MAX_RETRIES=3
+AI_FILE_LOOP=false
+```
+
+Queue được lưu trong `data/queue/`. Mục chỉ bị xóa sau khi xử lý thành công;
+lỗi tạm thời được retry có backoff, còn mục hỏng quá giới hạn được chuyển vào
+`data/queue_quarantine/`. Video tải lên chạy một lượt mặc định để không tạo sự
+kiện lặp vô hạn.
+
+Chạy smoke benchmark có thể lặp lại trên video đã chép vào `data/`:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml run --rm backend `
+  python -m app.benchmark /data/benchmarks/inbox/video-test-cam.mp4 `
+  --sample-fps 2
+```
+
+Báo cáo JSON ghi SHA-256 của video, phiên bản model, execution provider,
+cold-start, p50/p95 inference và các ứng viên biển số. Đây không phải benchmark
+độ chính xác: nếu chưa có ground truth được gắn nhãn và version hóa, báo cáo sẽ
+không đưa ra precision, recall hay tỷ lệ bỏ sót.

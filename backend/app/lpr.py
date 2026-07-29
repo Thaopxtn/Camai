@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import statistics
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,18 +26,97 @@ class PlatePrediction:
 
 
 class LprEngine:
+    DETECTOR_MODEL = "yolo-v9-t-384-license-plate-end2end"
+    OCR_MODEL = "cct-s-v2-global-model"
+    LIBRARY_VERSION = "fast-alpr-0.4.0"
+
     """Lazy, thread-safe adapter around FastALPR."""
 
-    def __init__(self, detector_threshold: float) -> None:
+    def __init__(
+        self,
+        detector_threshold: float = 0.35,
+        cpu_threads: int = 2,
+        device: str = "auto",
+    ) -> None:
+        if device not in {"auto", "cpu", "cuda"}:
+            raise ValueError("device must be auto, cpu, or cuda")
         self.detector_threshold = detector_threshold
+        self.cpu_threads = cpu_threads
+        self.device = device
         self._model: Any | None = None
         self._lock = threading.Lock()
-        self._predict_lock = threading.Lock()
+        self._predict_condition = threading.Condition()
+        self._next_ticket = 0
+        self._serving_ticket = 0
+        self._thread_stats = threading.local()
+        self.provider = "uninitialized"
         self.last_error: str | None = None
 
     @property
     def ready(self) -> bool:
         return self._model is not None
+
+    def _create_session_options(self):
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = self.cpu_threads
+        options.inter_op_num_threads = 1
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return options
+
+    def _provider_config(self) -> tuple[list[str], str]:
+        import onnxruntime as ort
+
+        available = set(ort.get_available_providers())
+        wants_cuda = self.device in {"auto", "cuda"}
+        if wants_cuda and "CUDAExecutionProvider" in available:
+            preload = getattr(ort, "preload_dlls", None)
+            if preload is not None:
+                try:
+                    preload(directory="")
+                except Exception:
+                    LOGGER.warning(
+                        "CUDA libraries could not be preloaded; session creation will verify them"
+                    )
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda"
+        if self.device == "cuda":
+            raise RuntimeError("CUDAExecutionProvider is not available")
+        return ["CPUExecutionProvider"], "cpu"
+
+    def _build_model(
+        self,
+        providers: list[str],
+        ocr_device: str,
+    ) -> Any:
+        from fast_alpr import ALPR
+
+        return ALPR(
+            detector_model=self.DETECTOR_MODEL,
+            detector_conf_thresh=self.detector_threshold,
+            detector_providers=providers,
+            detector_sess_options=self._create_session_options(),
+            ocr_model=self.OCR_MODEL,
+            ocr_device=ocr_device,
+            ocr_providers=providers,
+            ocr_sess_options=self._create_session_options(),
+        )
+
+    @property
+    def model_version(self) -> str:
+        return (
+            f"{self.LIBRARY_VERSION}:{self.DETECTOR_MODEL}+{self.OCR_MODEL};"
+            f"provider={self.provider}"
+        )
+
+    def last_call_stats(self) -> dict[str, float]:
+        return dict(
+            getattr(
+                self._thread_stats,
+                "value",
+                {"wait_ms": 0.0, "inference_ms": 0.0},
+            )
+        )
 
     def _get_model(self) -> Any:
         if self._model is not None:
@@ -44,42 +124,23 @@ class LprEngine:
         with self._lock:
             if self._model is None:
                 try:
-                    import os
-                    import ctypes
-                    cudnn_dir = "/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib"
-                    cublas_dir = "/usr/local/lib/python3.12/dist-packages/nvidia/cublas/lib"
-                    if os.path.exists(cudnn_dir):
-                        os.environ["LD_LIBRARY_PATH"] = f"{cudnn_dir}:{cublas_dir}:" + os.environ.get("LD_LIBRARY_PATH", "")
+                    providers, ocr_device = self._provider_config()
+                    try:
+                        self._model = self._build_model(providers, ocr_device)
+                    except Exception:
+                        if self.device != "auto" or ocr_device != "cuda":
+                            raise
+                        LOGGER.warning(
+                            "CUDA model initialization failed; falling back to CPU",
+                            exc_info=True,
+                        )
+                        providers = ["CPUExecutionProvider"]
+                        ocr_device = "cpu"
+                        self._model = self._build_model(providers, ocr_device)
 
-                    for cudnn_path in [
-                        f"{cudnn_dir}/libcudnn.so.9",
-                        f"{cublas_dir}/libcublas.so.12",
-                    ]:
-                        try:
-                            ctypes.cdll.LoadLibrary(cudnn_path)
-                        except Exception:
-                            pass
-
-                    from fast_alpr import ALPR
-                    import sys
-                    
-                    print("DEBUG: About to instantiate ALPR...", file=sys.stderr)
-                    sys.stderr.flush()
-                    
-                    self._model = ALPR(
-                        detector_model="yolo-v9-t-384-license-plate-end2end",
-                        detector_conf_thresh=self.detector_threshold,
-                        detector_providers=["CPUExecutionProvider"],
-                        ocr_model="cct-s-v2-global-model",
-                        ocr_device="cpu",
-                        ocr_providers=["CPUExecutionProvider"],
-                    )
-                    
-                    print("DEBUG: ALPR instantiated successfully!", file=sys.stderr)
-                    sys.stderr.flush()
-                    # Note: fast_alpr automatically uses the same device for detector if supported
+                    self.provider = providers[0]
                     self.last_error = None
-                    LOGGER.info("FastALPR model loaded")
+                    LOGGER.info("FastALPR model loaded with %s", self.provider)
                 except Exception as exc:  # model download/backend failures need status visibility
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     raise
@@ -96,13 +157,26 @@ class LprEngine:
             return []
 
         model = self._get_model()
-        acquired = self._predict_lock.acquire(blocking=False)
-        if not acquired:
-            return []
+        request_started = time.perf_counter()
+        with self._predict_condition:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._predict_condition.wait_for(
+                lambda: ticket == self._serving_ticket
+            )
+        inference_started = time.perf_counter()
         try:
             results = model.predict(frame_bgr)
         finally:
-            self._predict_lock.release()
+            inference_finished = time.perf_counter()
+            self._thread_stats.value = {
+                "wait_ms": (inference_started - request_started) * 1000.0,
+                "inference_ms": (inference_finished - inference_started) * 1000.0,
+            }
+            with self._predict_condition:
+                self._serving_ticket += 1
+                self._predict_condition.notify_all()
+
         predictions: list[PlatePrediction] = []
         for result in results:
             ocr = result.ocr
@@ -122,6 +196,8 @@ class LprEngine:
                 continue
 
             detection = result.detection
+            if detection is None or detection.bounding_box is None:
+                continue
             bbox = detection.bounding_box
             detection_confidence = float(
                 getattr(detection, "confidence", getattr(detection, "score", 0.0))
@@ -137,19 +213,4 @@ class LprEngine:
                 )
             )
         return predictions
-
-class YoloTrackerEngine:
-    def __init__(self, model_path: str):
-        self.model_path = model_path
-        self._model = None
-        self._lock = threading.Lock()
-
-    def track(self, frame: np.ndarray):
-        if self._model is None:
-            with self._lock:
-                if self._model is None:
-                    from ultralytics import YOLO
-                    self._model = YOLO(self.model_path)
-        results = self._model.track(frame, persist=True, tracker="bytetrack.yaml", verbose=False)
-        return results
 
