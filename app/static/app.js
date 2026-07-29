@@ -3,8 +3,11 @@ const state = {
   offset: 0,
   total: 0,
   pollTimer: null,
+  trackingSockets: new Map(),
   cameras: [],
 };
+const TRACKING_MAX_SOURCE_AGE_SECONDS = 0.75;
+
 
 const elements = {
   aiToggle: document.querySelector("#ai-toggle"),
@@ -222,6 +225,285 @@ async function loadStats() {
   renderRecognition(stats.recognition, health.go2rtc_online);
 }
 
+function animateTrackingOverlay(cameraId) {
+  const connection = state.trackingSockets.get(cameraId);
+  const container = document.getElementById(`tracking-${cameraId}`);
+  if (!connection || connection.closed || !container) return;
+
+  const elapsedSeconds = Math.max(
+    0,
+    (performance.now() - connection.packetReceivedAt) / 1000,
+  );
+  const maxPredictionSeconds = (
+    connection.videoLeadSeconds + TRACKING_MAX_SOURCE_AGE_SECONDS
+  );
+  const predictionSeconds = Math.min(
+    maxPredictionSeconds,
+    connection.videoLeadSeconds + connection.sourceAgeSeconds + elapsedSeconds,
+  );
+  container.querySelectorAll(".tracking-box").forEach((box) => {
+    const velocityX = Number(box.dataset.velocityX || 0);
+    const velocityY = Number(box.dataset.velocityY || 0);
+    const scale = Number(box.dataset.scale || 1);
+    box.style.transform = `translate(${velocityX * scale * predictionSeconds}px, ${velocityY * scale * predictionSeconds}px)`;
+  });
+
+  connection.animationFrame = null;
+  if (predictionSeconds < maxPredictionSeconds) {
+    connection.animationFrame = window.requestAnimationFrame(
+      () => animateTrackingOverlay(cameraId),
+    );
+  }
+}
+
+function scheduleTrackingAnimation(cameraId) {
+  const connection = state.trackingSockets.get(cameraId);
+  if (!connection) return;
+  if (connection.animationFrame !== null) {
+    window.cancelAnimationFrame(connection.animationFrame);
+  }
+  connection.animationFrame = window.requestAnimationFrame(
+    () => animateTrackingOverlay(cameraId),
+  );
+}
+
+function clearTrackingOverlay(cameraId, message = "Đang chờ dữ liệu AI") {
+  const container = document.getElementById(`tracking-${cameraId}`);
+  if (!container) return;
+  const connection = state.trackingSockets.get(cameraId);
+  if (connection && connection.animationFrame !== null) {
+    window.cancelAnimationFrame(connection.animationFrame);
+    connection.animationFrame = null;
+  }
+  connection?.motion.clear();
+  container.querySelectorAll(".tracking-box").forEach((box) => box.remove());
+  const summary = container.querySelector(".tracking-summary");
+  if (summary) {
+    summary.textContent = message;
+    summary.classList.add("is-idle");
+  }
+  const metrics = document.getElementById(`tracking-fps-${cameraId}`);
+  if (metrics) metrics.innerHTML = "";
+}
+
+function renderVehicleTracking(cameraId, data) {
+  const container = document.getElementById(`tracking-${cameraId}`);
+  if (!container) return;
+
+  const connection = state.trackingSockets.get(cameraId);
+  const sourceWidth = Number(data.width);
+  const sourceHeight = Number(data.height);
+  const objects = Array.isArray(data.objects) ? data.objects : [];
+  if (sourceWidth <= 0 || sourceHeight <= 0) {
+    clearTrackingOverlay(cameraId, "Camera chưa có dữ liệu tracking");
+    return;
+  }
+
+  const displayWidth = container.clientWidth;
+  const displayHeight = container.clientHeight;
+  if (displayWidth <= 0 || displayHeight <= 0) return;
+
+  const scale = Math.min(
+    displayWidth / sourceWidth,
+    displayHeight / sourceHeight,
+  );
+  const renderedWidth = sourceWidth * scale;
+  const renderedHeight = sourceHeight * scale;
+  const offsetX = (displayWidth - renderedWidth) / 2;
+  const offsetY = (displayHeight - renderedHeight) / 2;
+  const frameTimestamp = Number(data.captured_at || data.ts);
+  const sourceAgeSeconds = Number.isFinite(frameTimestamp)
+    ? Math.min(
+        TRACKING_MAX_SOURCE_AGE_SECONDS,
+        Math.max(0, Date.now() / 1000 - frameTimestamp),
+      )
+    : 0;
+  const videoLeadSeconds = Math.min(
+    1,
+    Math.max(0, Number(data.video_lead_seconds) || 0),
+  );
+  if (connection) {
+    connection.packetReceivedAt = performance.now();
+    connection.sourceAgeSeconds = sourceAgeSeconds;
+    connection.videoLeadSeconds = videoLeadSeconds;
+  }
+  const existing = new Map(
+    Array.from(container.querySelectorAll(".tracking-box")).map((element) => [
+      element.dataset.trackId,
+      element,
+    ]),
+  );
+  const visibleTrackIds = new Set();
+
+  objects.forEach((object) => {
+    if (!Array.isArray(object.box) || object.box.length !== 4) return;
+    const [x1, y1, x2, y2] = object.box.map(Number);
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return;
+    const trackId = String(object.track_id || "");
+    if (!trackId) return;
+    visibleTrackIds.add(trackId);
+
+    let boxElement = existing.get(trackId);
+    const centerX = (x1 + x2) / 2;
+    const centerY = (y1 + y2) / 2;
+    const previous = connection?.motion.get(trackId);
+    let velocityX = previous?.velocityX || 0;
+    let velocityY = previous?.velocityY || 0;
+    if (
+      previous
+      && Number.isFinite(frameTimestamp)
+      && frameTimestamp > previous.timestamp
+      && frameTimestamp - previous.timestamp < 2
+    ) {
+      const elapsed = frameTimestamp - previous.timestamp;
+      const measuredX = (centerX - previous.centerX) / elapsed;
+      const measuredY = (centerY - previous.centerY) / elapsed;
+      velocityX = velocityX * 0.2 + measuredX * 0.8;
+      velocityY = velocityY * 0.2 + measuredY * 0.8;
+    }
+    connection?.motion.set(trackId, {
+      centerX,
+      centerY,
+      timestamp: frameTimestamp,
+      velocityX,
+      velocityY,
+    });
+
+    if (!boxElement) {
+      boxElement = document.createElement("div");
+      boxElement.className = "tracking-box";
+      boxElement.dataset.trackId = trackId;
+      const label = document.createElement("span");
+      label.className = "tracking-label";
+      boxElement.appendChild(label);
+      container.appendChild(boxElement);
+    }
+
+    boxElement.style.left = `${offsetX + x1 * scale}px`;
+    boxElement.style.top = `${offsetY + y1 * scale}px`;
+    boxElement.style.width = `${Math.max(2, (x2 - x1) * scale)}px`;
+    boxElement.style.height = `${Math.max(2, (y2 - y1) * scale)}px`;
+    boxElement.dataset.velocityX = String(velocityX);
+    boxElement.dataset.velocityY = String(velocityY);
+    boxElement.dataset.scale = String(scale);
+    boxElement.classList.toggle(
+      "is-predicted",
+      Boolean(object.predicted),
+    );
+    boxElement.classList.toggle(
+      "is-label-below",
+      offsetY + y1 * scale < 24,
+    );
+    const compactLabel = (
+      (x2 - x1) * scale < 42
+      || (y2 - y1) * scale < 28
+      || Boolean(object.predicted)
+    );
+    boxElement.classList.toggle("is-compact", compactLabel);
+    const score = Number(object.score);
+    const scoreText = Number.isFinite(score)
+      ? ` • ${Math.round(score * 100)}%`
+      : "";
+    boxElement.querySelector(".tracking-label").textContent =
+      `${object.label || `Xe ${trackId}`}${scoreText}`;
+    if (compactLabel) {
+      boxElement.querySelector(".tracking-label").textContent = trackId;
+    }
+  });
+
+  existing.forEach((element, trackId) => {
+    if (!visibleTrackIds.has(trackId)) {
+      element.remove();
+      connection?.motion.delete(trackId);
+    }
+  });
+
+  const summary = container.querySelector(".tracking-summary");
+  if (summary) {
+    summary.textContent = `Đang theo dõi: ${objects.length} xe`;
+    summary.classList.toggle("is-idle", objects.length === 0);
+  }
+
+  const metrics = document.getElementById(`tracking-fps-${cameraId}`);
+  if (metrics) {
+    const aiFps = Number(data.fps?.ai || 0);
+    const cameraFps = Number(data.fps?.cam || 0);
+    metrics.innerHTML = "";
+    const fpsLabel = document.createElement("span");
+    fpsLabel.textContent = `AI ${aiFps.toFixed(1)} FPS`;
+    fpsLabel.classList.toggle("fps-warning", aiFps > 0 && aiFps < 1);
+    const cameraLabel = document.createElement("span");
+    cameraLabel.textContent = `CAM ${cameraFps.toFixed(1)} FPS`;
+    const syncLabel = document.createElement("span");
+    syncLabel.textContent = `LEAD ${Math.round(videoLeadSeconds * 1000)}ms`;
+    metrics.append(fpsLabel, cameraLabel, syncLabel);
+  }
+
+  if (connection) {
+    window.clearTimeout(connection.staleTimer);
+    connection.staleTimer = window.setTimeout(
+      () => clearTrackingOverlay(cameraId, "Mất dữ liệu tracking"),
+      3500,
+    );
+    scheduleTrackingAnimation(cameraId);
+  }
+}
+
+function closeTrackingSockets() {
+  state.trackingSockets.forEach((connection) => {
+    connection.closed = true;
+    window.clearTimeout(connection.retryTimer);
+    window.clearTimeout(connection.staleTimer);
+    if (connection.animationFrame !== null) {
+      window.cancelAnimationFrame(connection.animationFrame);
+    }
+    connection.socket?.close();
+  });
+  state.trackingSockets.clear();
+}
+
+function connectCameraTracking(cameraId) {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const connection = {
+    closed: false,
+    animationFrame: null,
+    motion: new Map(),
+    packetReceivedAt: performance.now(),
+    videoLeadSeconds: 0,
+    sourceAgeSeconds: 0,
+    retryTimer: null,
+    staleTimer: null,
+    socket: null,
+  };
+  state.trackingSockets.set(cameraId, connection);
+  const socket = new WebSocket(
+    `${protocol}//${window.location.host}/api/cameras/${encodeURIComponent(cameraId)}/tracking`,
+  );
+  connection.socket = socket;
+
+  socket.onmessage = (event) => {
+    try {
+      renderVehicleTracking(cameraId, JSON.parse(event.data));
+    } catch (_) {
+      clearTrackingOverlay(cameraId, "Dữ liệu tracking không hợp lệ");
+    }
+  };
+  socket.onerror = () => socket.close();
+  socket.onclose = () => {
+    if (connection.closed) return;
+    clearTrackingOverlay(cameraId, "Đang kết nối lại tracking");
+    connection.retryTimer = window.setTimeout(() => {
+      if (state.trackingSockets.get(cameraId) !== connection) return;
+      state.trackingSockets.delete(cameraId);
+      connectCameraTracking(cameraId);
+    }, 2000);
+  };
+}
+
+function startTrackingSockets() {
+  state.cameras.forEach((camera) => connectCameraTracking(camera.id));
+}
+
 async function loadCameras() {
   const data = await request("/api/cameras");
   state.cameras = data.items || [];
@@ -229,6 +511,7 @@ async function loadCameras() {
   // Populate camera filter dropdown
   const prevVal = elements.cameraFilter.value;
   elements.cameraFilter.innerHTML = '<option value="">Tất cả camera</option>';
+  closeTrackingSockets();
   state.cameras.forEach(cam => {
     const opt = document.createElement("option");
     opt.value = cam.name;
@@ -238,13 +521,13 @@ async function loadCameras() {
   elements.cameraFilter.value = prevVal;
 
   elements.camerasContainer.innerHTML = state.cameras.map(cam => {
-    const isFile = cam.rtsp_url && cam.rtsp_url.startsWith('file://');
+    const isFile = cam.source_type === 'file';
     let videoStage = '';
     
     if (isFile) {
-      const fileName = cam.rtsp_url.split('/').pop();
-      videoStage = `<video src="/videos/${fileName}" autoplay loop muted playsinline style="width: 100%; height: 100%; object-fit: cover; border-radius: 8px;"></video>
-      <div class="video-overlay"><span>Upload</span><span>Looping</span></div>`;
+      const fileName = encodeURIComponent(cam.source_label);
+      videoStage = `<video src="/videos/${fileName}" autoplay muted controls playsinline style="width: 100%; height: 100%; object-fit: cover; border-radius: 8px;"></video>
+      <div class="video-overlay"><span>Upload</span><span>One-shot</span></div>`;
     } else {
       const streamUrl = `/go2rtc/stream.html?src=${cam.id}&mode=webrtc,mse`;
       videoStage = `<iframe id="frame-${cam.id}" src="${streamUrl}" title="Luồng camera WebRTC" allow="autoplay; fullscreen" loading="eager"></iframe>
@@ -258,7 +541,7 @@ async function loadCameras() {
         <div class="panel-heading">
           <div>
             <span class="live-pill"><i></i> LIVE</span>
-            <h2 title="${escapeHtml(cam.rtsp_url)}">${escapeHtml(cam.name)}</h2>
+            <h2 title="${escapeHtml(cam.source_label || cam.name)}">${escapeHtml(cam.name)}</h2>
             <p>${escapeHtml(cam.location)}</p>
           </div>
           <div class="camera-actions">
@@ -272,9 +555,14 @@ async function loadCameras() {
         </div>
         <div class="video-stage">
           ${videoStage}
+          <div class="tracking-container" id="tracking-${escapeHtml(cam.id)}" aria-hidden="true">
+            <div class="tracking-summary is-idle">Đang chờ dữ liệu AI</div>
+          </div>
+          <div class="fps-metrics" id="tracking-fps-${escapeHtml(cam.id)}"></div>
         </div>
       </article>`;
   }).join("");
+  startTrackingSockets();
 }
 
 async function refreshAll(showMessage = false) {
@@ -488,11 +776,11 @@ async function pollQueue() {
     const emptyState = document.querySelector("#queue-empty-state");
     
     if (allItems.length === 0) {
-      queueCount.textContent = "0 khung hình";
+      queueCount.textContent = "0 đối tượng";
       container.innerHTML = "";
       emptyState.style.display = "flex";
     } else {
-      queueCount.textContent = `${allItems.length} khung hình đang/đã xử lý`;
+      queueCount.textContent = `${allItems.length} đối tượng đang theo dõi/đã chốt`;
       emptyState.style.display = "none";
       
       while (container.children.length > allItems.length) {
@@ -520,18 +808,34 @@ async function pollQueue() {
           const statusText = div.querySelector('.status-text');
           const infoContainer = div.querySelector('.info-container');
           
-          const newSrc = `data:image/jpeg;base64,${item.thumbnail}`;
-          if (img.src !== newSrc) img.src = newSrc;
+          const newSrc = item.image_url
+            || (item.thumbnail ? `data:image/jpeg;base64,${item.thumbnail}` : "");
+          if (img.getAttribute("src") !== newSrc) {
+            img.setAttribute("src", newSrc);
+          }
           
           let statusColor = "#a1a1aa";
-          if (item.status && item.status.includes("Hoàn thành")) statusColor = item.events_count > 0 ? "#4ade80" : "#60a5fa";
-          else if (item.status && item.status.includes("Đang phân tích")) statusColor = "#facc15";
+          if (item.kind === "completed_track") {
+            statusColor = "#4ade80";
+          } else if (item.kind === "active_track") {
+            statusColor = "#facc15";
+          }
           
           infoContainer.style.color = statusColor;
           camName.textContent = `🎥 ${item.camera_name}`;
-          statusText.textContent = `${formatDateTime(item.queued_at).split(' ')[1] || item.queued_at} - ${item.status || "Đang chờ"}`;
+          statusText.textContent = `${formatDateTime(item.queued_at).split(' ')[1] || item.queued_at} - ${item.status || "Đang theo dõi"}`;
           
-          const badgeHtml = item.events_count > 0 ? `<div style="position:absolute;top:4px;right:4px;background:#16a34a;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:bold;">${item.events_count} biển số</div>` : "";
+          const badgeParts = [];
+          if (item.plate) {
+            badgeParts.push(escapeHtml(item.plate));
+          }
+          const quality = Number(item.quality_score);
+          if (Number.isFinite(quality)) {
+            badgeParts.push(`${quality.toFixed(1)}%`);
+          }
+          const badgeHtml = badgeParts.length > 0
+            ? `<div style="position:absolute;top:4px;right:4px;background:#16a34a;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:bold;">${badgeParts.join(" • ")}</div>`
+            : "";
           if (badgeContainer.innerHTML !== badgeHtml) badgeContainer.innerHTML = badgeHtml;
       });
     }

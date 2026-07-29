@@ -5,6 +5,7 @@ import json
 import os
 import logging
 import queue
+import subprocess
 import threading
 import time
 import uuid
@@ -20,6 +21,7 @@ import numpy as np
 from .config import Settings
 from .database import EventDatabase, EventRecord, CameraRecord
 from .lpr import LprEngine, PlatePrediction
+from .vehicle import VehicleDetector, VehicleTracker
 
 
 LOGGER = logging.getLogger(__name__)
@@ -41,10 +43,16 @@ class ActiveTrack:
     only the best one (highest combined confidence score).
     """
 
+    QUALITY_AREA_REFERENCE = 6_000.0
+    QUALITY_SHARPNESS_REFERENCE = 500.0
+
     __slots__ = (
         "track_id", "plate", "best_prediction", "best_frame",
         "best_score", "last_center", "last_seen", "camera_name",
-        "camera_location", "hit_count",
+        "camera_location", "camera_id", "captured_at",
+        "allow_duplicates", "hit_count", "first_seen",
+        "first_captured_at", "last_captured_at", "best_plate_area",
+        "best_sharpness", "best_thumbnail",
     )
 
     def __init__(
@@ -53,39 +61,170 @@ class ActiveTrack:
         frame_bgr: np.ndarray,
         camera_name: str,
         camera_location: str,
+        camera_id: str,
+        captured_at: str,
+        allow_duplicates: bool,
     ) -> None:
+        quality, plate_area, sharpness = self._quality_metrics(
+            prediction, frame_bgr
+        )
+        now = time.monotonic()
         self.track_id: str = uuid.uuid4().hex[:12]
         self.plate: str = prediction.plate
         self.best_prediction: PlatePrediction = prediction
-        self.best_frame: np.ndarray = frame_bgr
-        self.best_score: float = self._score(prediction)
+        self.best_frame: np.ndarray = frame_bgr.copy()
+        self.best_score: float = quality
         self.last_center: tuple[float, float] = self._center(prediction.box)
-        self.last_seen: float = time.monotonic()
+        self.first_seen: float = now
+        self.last_seen: float = now
         self.camera_name: str = camera_name
         self.camera_location: str = camera_location
+        self.camera_id: str = camera_id
+        self.captured_at: str = captured_at
+        self.first_captured_at: str = captured_at
+        self.last_captured_at: str = captured_at
+        self.allow_duplicates: bool = allow_duplicates
         self.hit_count: int = 1
+        self.best_plate_area: int = plate_area
+        self.best_sharpness: float = sharpness
+        self.best_thumbnail: str = self._build_thumbnail(
+            prediction, frame_bgr
+        )
 
-    @staticmethod
-    def _score(pred: PlatePrediction) -> float:
-        """Combined confidence: heavily weights OCR, adds detection bonus."""
-        return pred.ocr_confidence * 0.7 + pred.detection_confidence * 0.3
+    @classmethod
+    def _quality_metrics(
+        cls,
+        prediction: PlatePrediction,
+        frame_bgr: np.ndarray,
+    ) -> tuple[float, int, float]:
+        """Score readable observations, favouring a large, sharp plate."""
+        frame_h, frame_w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = prediction.box
+        x1 = max(0, min(x1, frame_w))
+        x2 = max(x1, min(x2, frame_w))
+        y1 = max(0, min(y1, frame_h))
+        y2 = max(y1, min(y2, frame_h))
+        plate_area = max(0, (x2 - x1) * (y2 - y1))
+
+        sharpness = 0.0
+        exposure_score = 0.0
+        plate_crop = frame_bgr[y1:y2, x1:x2]
+        if plate_crop.size:
+            gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            mean_luma = float(gray.mean())
+            exposure_score = max(
+                0.0, 1.0 - abs(mean_luma - 128.0) / 128.0
+            )
+
+        area_score = plate_area / (
+            plate_area + cls.QUALITY_AREA_REFERENCE
+        )
+        sharpness_score = sharpness / (
+            sharpness + cls.QUALITY_SHARPNESS_REFERENCE
+        )
+        quality = (
+            prediction.ocr_confidence * 0.35
+            + prediction.detection_confidence * 0.15
+            + area_score * 0.35
+            + sharpness_score * 0.10
+            + exposure_score * 0.05
+        )
+        return quality, plate_area, sharpness
 
     @staticmethod
     def _center(box: tuple[int, int, int, int]) -> tuple[float, float]:
         x1, y1, x2, y2 = box
         return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
 
-    def update(self, prediction: PlatePrediction, frame_bgr: np.ndarray) -> None:
-        """Update the track with a new detection if it scores higher."""
+    def update(
+        self, prediction: PlatePrediction, frame_bgr: np.ndarray, captured_at: str
+    ) -> bool:
+        """Update lifecycle state and retain only the best observation."""
         self.last_seen = time.monotonic()
+        self.last_captured_at = captured_at
         self.last_center = self._center(prediction.box)
         self.hit_count += 1
-        score = self._score(prediction)
-        if score > self.best_score:
-            self.best_score = score
+        quality, plate_area, sharpness = self._quality_metrics(
+            prediction, frame_bgr
+        )
+        if quality > self.best_score:
+            self.best_score = quality
             self.best_prediction = prediction
-            self.best_frame = frame_bgr
+            self.best_frame = frame_bgr.copy()
             self.plate = prediction.plate
+            self.captured_at = captured_at
+            self.best_plate_area = plate_area
+            self.best_sharpness = sharpness
+            self.best_thumbnail = self._build_thumbnail(
+                prediction, frame_bgr
+            )
+            return True
+        return False
+
+    @staticmethod
+    def _build_thumbnail(
+        prediction: PlatePrediction,
+        frame_bgr: np.ndarray,
+    ) -> str:
+        """Build a wide vehicle-context preview around the detected plate."""
+        frame_h, frame_w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = prediction.box
+        plate_w = max(1, x2 - x1)
+        plate_h = max(1, y2 - y1)
+        center_x = (x1 + x2) // 2
+        center_y = (y1 + y2) // 2
+
+        crop_w = min(frame_w, max(int(plate_w * 7.5), 720))
+        crop_h = min(
+            frame_h,
+            max(int(crop_w * 9 / 16), int(plate_h * 7), 405),
+        )
+        crop_center_y = center_y - int(crop_h * 0.20)
+        crop_x1 = max(0, min(center_x - crop_w // 2, frame_w - crop_w))
+        crop_y1 = max(
+            0, min(crop_center_y - crop_h // 2, frame_h - crop_h)
+        )
+        context = frame_bgr[
+            crop_y1:crop_y1 + crop_h,
+            crop_x1:crop_x1 + crop_w,
+        ]
+        if context.size == 0:
+            return ""
+
+        preview = context
+        if context.shape[1] > 720:
+            scale = 720 / context.shape[1]
+            preview = cv2.resize(
+                context,
+                (720, max(1, int(context.shape[0] * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, encoded = cv2.imencode(
+            ".jpg",
+            preview,
+            [int(cv2.IMWRITE_JPEG_QUALITY), 82],
+        )
+        if not ok:
+            return ""
+        return base64.b64encode(encoded.tobytes()).decode("ascii")
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "id": f"track-{self.track_id}",
+            "queued_at": self.last_captured_at,
+            "thumbnail": self.best_thumbnail,
+            "status": f"Đang theo dõi • {self.hit_count} khung",
+            "events_count": 0,
+            "plate": self.best_prediction.display_plate,
+            "quality_score": round(self.best_score * 100.0, 1),
+            "plate_area_px": self.best_plate_area,
+            "sharpness": round(self.best_sharpness, 1),
+            "track_hits": self.hit_count,
+            "track_started_at": self.first_captured_at,
+            "track_ended_at": self.last_captured_at,
+            "kind": "active_track",
+        }
 
     def age(self) -> float:
         """Seconds since last detection update."""
@@ -93,8 +232,6 @@ class ActiveTrack:
 
 
 class EventProcessor:
-    # How long (seconds) to wait after last detection before committing a track
-    TRACK_COMMIT_TIMEOUT = 0.5
     # Max spatial distance (fraction of frame diagonal) to match a detection
     MATCH_MAX_DISTANCE_RATIO = 0.25
     # Min text similarity ratio to match plates
@@ -119,14 +256,17 @@ class EventProcessor:
     def analyze_and_store(
         self,
         frame_bgr: np.ndarray,
+        camera_id: str,
         camera_name: str,
         camera_location: str,
         *,
+        captured_at: str | None = None,
         allow_duplicates: bool = False,
         full_frame_bgr: np.ndarray | None = None,
         roi_x_offset: int = 0,
         roi_y_offset: int = 0,
     ) -> tuple[list[dict[str, Any]], list[PlatePrediction]]:
+        captured_at = captured_at or utc_now()
         raw_predictions = self.engine.predict(frame_bgr)
         target_frame = full_frame_bgr if full_frame_bgr is not None else frame_bgr
         
@@ -153,9 +293,9 @@ class EventProcessor:
         frame_diagonal = (frame_w ** 2 + frame_h ** 2) ** 0.5
 
         with self._lock:
-            if camera_name not in self._active_tracks:
-                self._active_tracks[camera_name] = []
-            tracks = self._active_tracks[camera_name]
+            if camera_id not in self._active_tracks:
+                self._active_tracks[camera_id] = []
+            tracks = self._active_tracks[camera_id]
 
             # --- Phase 1: Match incoming predictions to existing tracks ---
             matched_track_ids: set[str] = set()
@@ -170,16 +310,31 @@ class EventProcessor:
                     continue
 
                 # Skip if recently committed (cooldown)
-                if not allow_duplicates and self._is_recently_committed(prediction.plate, camera_name):
+                if not allow_duplicates and self._is_recently_committed(
+                    prediction.plate, camera_id
+                ):
                     continue
 
-                best_match = self._find_best_match(prediction, tracks, frame_diagonal)
+                best_match = self._find_best_match(
+                    prediction,
+                    tracks,
+                    frame_diagonal,
+                    excluded_track_ids=matched_track_ids,
+                )
                 if best_match is not None:
-                    best_match.update(prediction, target_frame)
+                    best_match.update(prediction, target_frame, captured_at)
                     matched_track_ids.add(best_match.track_id)
                 else:
                     # New vehicle entering the frame
-                    new_track = ActiveTrack(prediction, target_frame, camera_name, camera_location)
+                    new_track = ActiveTrack(
+                        prediction,
+                        target_frame,
+                        camera_name,
+                        camera_location,
+                        camera_id,
+                        captured_at,
+                        allow_duplicates,
+                    )
                     tracks.append(new_track)
                     matched_track_ids.add(new_track.track_id)
 
@@ -187,14 +342,14 @@ class EventProcessor:
             committed_events: list[dict[str, Any]] = []
             remaining_tracks: list[ActiveTrack] = []
             for track in tracks:
-                if track.age() > self.TRACK_COMMIT_TIMEOUT:
+                if track.age() > self.settings.ai_track_timeout_seconds:
                     # Commit only if the track has enough quality (at least 1 hit)
                     event = self._commit_track(track)
                     if event is not None:
                         committed_events.append(event)
                 else:
                     remaining_tracks.append(track)
-            self._active_tracks[camera_name] = remaining_tracks
+            self._active_tracks[camera_id] = remaining_tracks
 
             # Purge old committed entries
             now = time.monotonic()
@@ -206,8 +361,39 @@ class EventProcessor:
 
         return committed_events, predictions
 
+    def analyze_image_and_store(
+        self,
+        frame_bgr: np.ndarray,
+        camera_name: str = "Upload",
+        camera_location: str = "Manual",
+    ) -> tuple[list[dict[str, Any]], list[PlatePrediction]]:
+        """Analyze one image and commit accepted predictions immediately."""
+        request_camera_id = f"manual:{uuid.uuid4()}"
+        _, predictions = self.analyze_and_store(
+            frame_bgr,
+            request_camera_id,
+            camera_name,
+            camera_location,
+            allow_duplicates=False,
+        )
+        events = self.flush_expired(request_camera_id, force=True)
+        with self._lock:
+            self._active_tracks.pop(request_camera_id, None)
+            prefix = f"{request_camera_id}:"
+            self._recently_committed = {
+                key: committed_at
+                for key, committed_at in self._recently_committed.items()
+                if not key.startswith(prefix)
+            }
+        return events, predictions
+
     def _find_best_match(
-        self, prediction: PlatePrediction, tracks: list[ActiveTrack], frame_diagonal: float
+        self,
+        prediction: PlatePrediction,
+        tracks: list[ActiveTrack],
+        frame_diagonal: float,
+        *,
+        excluded_track_ids: set[str],
     ) -> ActiveTrack | None:
         """Find the existing track that best matches a new detection.
 
@@ -220,6 +406,8 @@ class EventProcessor:
         best_combined_score = 0.0
 
         for track in tracks:
+            if track.track_id in excluded_track_ids:
+                continue
             # Spatial distance (normalized by frame diagonal)
             dx = pred_center[0] - track.last_center[0]
             dy = pred_center[1] - track.last_center[1]
@@ -244,9 +432,9 @@ class EventProcessor:
 
         return best_track
 
-    def _is_recently_committed(self, plate: str, camera_name: str) -> bool:
+    def _is_recently_committed(self, plate: str, camera_id: str) -> bool:
         """Check if a plate was recently committed (cooldown still active)."""
-        key = f"{plate}_{camera_name}"
+        key = f"{camera_id}:{plate}"
         last_committed = self._recently_committed.get(key)
         if last_committed is None:
             return False
@@ -255,6 +443,17 @@ class EventProcessor:
     def _commit_track(self, track: ActiveTrack) -> dict[str, Any] | None:
         """Save the best prediction from a completed track as an event."""
         prediction = track.best_prediction
+        if (
+            not track.allow_duplicates
+            and self._is_recently_committed(
+                prediction.plate, track.camera_id
+            )
+        ):
+            LOGGER.info(
+                "Suppressing duplicate completed track %s", track.track_id
+            )
+            return None
+
         frame_bgr = track.best_frame
         camera_name = track.camera_name
         camera_location = track.camera_location
@@ -266,13 +465,67 @@ class EventProcessor:
         )
 
         # Mark as recently committed
-        key = f"{prediction.plate}_{camera_name}"
+        key = f"{track.camera_id}:{prediction.plate}"
         self._recently_committed[key] = time.monotonic()
 
-        return self._store(frame_bgr, prediction, camera_name, camera_location)
+        event = self._store(
+            frame_bgr,
+            prediction,
+            camera_name,
+            camera_location,
+            captured_at=track.captured_at,
+        )
+        event.update(
+            quality_score=round(track.best_score * 100.0, 1),
+            plate_area_px=track.best_plate_area,
+            sharpness=round(track.best_sharpness, 1),
+            track_hits=track.hit_count,
+            track_started_at=track.first_captured_at,
+            track_ended_at=track.last_captured_at,
+            track_duration_ms=max(
+                0, round((track.last_seen - track.first_seen) * 1000)
+            ),
+            thumbnail=track.best_thumbnail,
+            kind="completed_track",
+        )
+        return event
+
+    def flush_expired(
+        self, camera_id: str, *, force: bool = False
+    ) -> list[dict[str, Any]]:
+        """Commit completed tracks even when no new inference item arrives."""
+        with self._lock:
+            tracks = self._active_tracks.get(camera_id, [])
+            completed = [
+                track for track in tracks
+                if force or track.age() > self.settings.ai_track_timeout_seconds
+            ]
+            self._active_tracks[camera_id] = [
+                track for track in tracks if track not in completed
+            ]
+            return [
+                event for track in completed
+                if (event := self._commit_track(track)) is not None
+            ]
+
+    def active_track_snapshots(
+        self, camera_id: str
+    ) -> list[dict[str, Any]]:
+        """Return the best observation currently retained for each track."""
+        with self._lock:
+            return [
+                track.snapshot()
+                for track in self._active_tracks.get(camera_id, [])
+            ]
 
     def _store(
-        self, frame_bgr: np.ndarray, prediction: PlatePrediction, camera_name: str, camera_location: str
+        self,
+        frame_bgr: np.ndarray,
+        prediction: PlatePrediction,
+        camera_name: str,
+        camera_location: str,
+        *,
+        captured_at: str,
     ) -> dict[str, Any]:
         height, width = frame_bgr.shape[:2]
         x1, y1, x2, y2 = prediction.box
@@ -282,7 +535,8 @@ class EventProcessor:
         y2 = max(y1 + 1, min(y2, height))
 
         plate_ratio = (x2 - x1) / max(1, y2 - y1)
-        vehicle_type = "Xe máy" if plate_ratio < 1.65 else "Xe ô tô"
+        is_tall_plate = plate_ratio < 1.65
+        vehicle_type = "Không phân loại"
 
         # Plate crop (tight)
         padding_x = max(8, int((x2 - x1) * 0.12))
@@ -299,10 +553,10 @@ class EventProcessor:
         cx = (x1 + x2) // 2
         cy = (y1 + y2) // 2
 
-        crop_w = max(int(pw * 5.5), 440)
+        crop_w = max(int(pw * 7.5), 720)
         crop_h = int(crop_w * 9 / 16)
 
-        if vehicle_type == "Xe máy":
+        if is_tall_plate:
             cy_offset = int(crop_h * 0.35)
         else:
             cy_offset = int(crop_h * 0.22)
@@ -364,14 +618,12 @@ class EventProcessor:
         self._write_jpeg(scene_path, annotated, quality=88)
         self._write_jpeg(plate_path, plate_crop, quality=94)
 
-        plate_ratio = (x2 - x1) / max(1, y2 - y1)
-        vehicle_type = "Xe máy" if plate_ratio < 1.65 else "Xe ô tô"
         record = EventRecord(
             plate=prediction.plate,
             display_plate=prediction.display_plate,
             ocr_confidence=prediction.ocr_confidence,
             detection_confidence=prediction.detection_confidence,
-            captured_at=utc_now(),
+            captured_at=captured_at,
             camera=camera_name,
             location=camera_location,
             vehicle_type=vehicle_type,
@@ -411,43 +663,170 @@ class FPSCounter:
         return len(self.timestamps) / self.window_size
 
 
+class FFmpegMjpegCapture:
+    """Bounded FFmpeg MJPEG pipe that returns OpenCV BGR frames."""
+
+    _JPEG_START = b"\xff\xd8"
+    _JPEG_END = b"\xff\xd9"
+    _READ_SIZE = 64 * 1024
+    _MAX_BUFFER_BYTES = 16 * 1024 * 1024
+    is_rate_limited = True
+
+    def __init__(self, stream_url: str, fps: float) -> None:
+        if fps <= 0:
+            raise ValueError("fps must be positive")
+
+        command = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-rtsp_transport",
+            "tcp",
+            "-timeout",
+            "5000000",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-analyzeduration",
+            "1000000",
+            "-probesize",
+            "1000000",
+            "-threads",
+            "1",
+            "-i",
+            stream_url,
+            "-an",
+            "-vf",
+            f"fps={fps:g}",
+            "-q:v",
+            "5",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ]
+        self._process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        self._buffer = bytearray()
+        self._release_lock = threading.Lock()
+        self._released = False
+
+    def isOpened(self) -> bool:
+        return (
+            not self._released
+            and self._process.poll() is None
+            and self._process.stdout is not None
+        )
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        stdout = self._process.stdout
+        if self._released or stdout is None:
+            return False, None
+
+        while not self._released:
+            start = self._buffer.find(self._JPEG_START)
+            if start >= 0:
+                end = self._buffer.find(self._JPEG_END, start + 2)
+                if end >= 0:
+                    jpeg = bytes(self._buffer[start : end + 2])
+                    del self._buffer[: end + 2]
+                    frame = cv2.imdecode(
+                        np.frombuffer(jpeg, dtype=np.uint8),
+                        cv2.IMREAD_COLOR,
+                    )
+                    if frame is not None:
+                        return True, frame
+                    continue
+
+            try:
+                chunk = stdout.read(self._READ_SIZE)
+            except (OSError, ValueError):
+                return False, None
+            if not chunk:
+                return False, None
+            self._buffer.extend(chunk)
+            if len(self._buffer) > self._MAX_BUFFER_BYTES:
+                latest_start = self._buffer.rfind(self._JPEG_START)
+                if latest_start > 0:
+                    del self._buffer[:latest_start]
+                else:
+                    self._buffer.clear()
+
+        return False, None
+
+    def set(self, _prop: int, _value: float) -> bool:
+        return False
+
+    def release(self) -> None:
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
+            process = self._process
+
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
+            self._buffer.clear()
+
+
 class RecognitionWorker:
     def __init__(
         self,
         settings: Settings,
         processor: EventProcessor,
         camera: CameraRecord,
+        vehicle_detector: VehicleDetector | None = None,
     ) -> None:
         self.settings = settings
         self.processor = processor
         self.camera = camera
+        self.vehicle_detector = vehicle_detector
+        self._vehicle_tracker = VehicleTracker(
+            max_missed_frames=getattr(
+                settings,
+                "vehicle_track_max_missed_frames",
+                3,
+            )
+        )
+        self._last_vehicle_error: str | None = None
         self._stop_event = threading.Event()
         self._enabled = settings.ai_enabled
         self._producer_thread: threading.Thread | None = None
         self._consumer_thread: threading.Thread | None = None
+        self._capture_lock = threading.Lock()
+        self._active_capture: Any | None = None
+        self._file_completed = False
         
         # Disk-backed queue setup
         self._queue_dir = Path(settings.data_dir) / "queue" / self.camera.id
         self._queue_dir.mkdir(parents=True, exist_ok=True)
-        self._queue = queue.Queue(maxsize=0)
+        self._completion_marker = self._queue_dir / ".file-completed"
+        if (
+            self.camera.rtsp_url.startswith("file://")
+            and not getattr(settings, "ai_file_loop", False)
+        ):
+            self._file_completed = self._completion_marker.exists()
+        self._queue = queue.Queue(maxsize=settings.ai_queue_max_items)
         self._recent_items = collections.deque(maxlen=10)
-        
-        # Resume existing queue items
-        try:
-            existing = []
-            for file in os.listdir(self._queue_dir):
-                if file.endswith(".json"):
-                    try:
-                        with open(self._queue_dir / file, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                            existing.append(data)
-                    except Exception:
-                        pass
-            existing.sort(key=lambda x: x.get("queued_at", 0))
-            for item in existing:
-                self._queue.put_nowait(item)
-        except Exception:
-            pass
+        if settings.ai_resume_queue:
+            self._resume_persisted_queue()
         
         self.ai_fps_counter = FPSCounter(2.0)
         self.stream_fps_counter = FPSCounter(2.0)
@@ -465,19 +844,19 @@ class RecognitionWorker:
             "last_event_at": None,
             "last_error": None,
             "queue_size": 0,
+            "file_completed": self._file_completed,
+            "full_scans": 0,
+            "motion_scans": 0,
+            "tracked_vehicles": 0,
+            "vehicle_inference_ms": 0.0,
+            "vehicle_inference_wait_ms": 0.0,
+            "vehicle_last_error": None,
         }
 
     def start(self) -> None:
         if self._producer_thread and self._producer_thread.is_alive():
             return
         self._stop_event.clear()
-        
-        while not self._queue.empty():
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-                
         self._producer_thread = threading.Thread(
             target=self._run_producer, name="camai-producer", daemon=True
         )
@@ -489,10 +868,17 @@ class RecognitionWorker:
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._capture_lock:
+            capture = self._active_capture
+        if capture is not None:
+            capture.release()
         if self._producer_thread:
             self._producer_thread.join(timeout=8)
         if self._consumer_thread:
             self._consumer_thread.join(timeout=8)
+
+        self._vehicle_tracker.reset()
+        LATEST_TRACKING_DATA.pop(self.camera.id, None)
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
@@ -502,37 +888,308 @@ class RecognitionWorker:
         with self._status_lock:
             status = dict(self._status)
             status["queue_size"] = self._queue.qsize()
+        status["fps"] = {
+            "ai": round(self.ai_fps_counter.get_fps(), 1),
+            "cam": round(self.stream_fps_counter.get_fps(), 1),
+            "drops": round(self.drops_counter.get_fps(), 1),
+        }
         status["model_ready"] = self.processor.engine.ready
         status["model_error"] = self.processor.engine.last_error
+        status["vehicle_detection_enabled"] = self.vehicle_detector is not None
+        status["vehicle_model_ready"] = bool(
+            self.vehicle_detector and self.vehicle_detector.ready
+        )
+        status["vehicle_model_error"] = (
+            self.vehicle_detector.last_error if self.vehicle_detector else None
+        )
+        status["vehicle_provider"] = (
+            self.vehicle_detector.provider if self.vehicle_detector else "disabled"
+        )
         return status
 
+    def _detect_and_track_vehicles(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        frame_captured_at: float | None = None,
+    ) -> None:
+        if self.vehicle_detector is None:
+            return
+
+        captured_at = frame_captured_at or time.time()
+        frame_height, frame_width = frame_bgr.shape[:2]
+        try:
+            detections = self.vehicle_detector.predict(frame_bgr)
+            objects = self._vehicle_tracker.update(
+                detections,
+                frame_width,
+                frame_height,
+            )
+            detector_stats = self.vehicle_detector.last_call_stats()
+            self._last_vehicle_error = None
+            self._update_status(
+                tracked_vehicles=len(objects),
+                vehicle_inference_ms=detector_stats["inference_ms"],
+                vehicle_inference_wait_ms=detector_stats["wait_ms"],
+                vehicle_last_error=None,
+            )
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            if error != self._last_vehicle_error:
+                LOGGER.exception(
+                    "Vehicle detection failed for camera %s",
+                    self.camera.id,
+                )
+                self._last_vehicle_error = error
+            objects = self._vehicle_tracker.update(
+                [],
+                frame_width,
+                frame_height,
+            )
+            self._update_status(
+                tracked_vehicles=len(objects),
+                vehicle_last_error=error,
+            )
+        objects = [
+            item
+            for item in objects
+            if int(item.get("missed", 0)) <= 1
+        ]
+        self._update_status(tracked_vehicles=len(objects))
+
+        processed_at = time.time()
+        LATEST_TRACKING_DATA[self.camera.id] = {
+            "ts": processed_at,
+            "captured_at": captured_at,
+            "processed_at": processed_at,
+            "width": frame_width,
+            "height": frame_height,
+            "fps": {
+                "ai": round(self.ai_fps_counter.get_fps(), 1),
+                "cam": round(self.stream_fps_counter.get_fps(), 1),
+                "drops": round(self.drops_counter.get_fps(), 1),
+            },
+            "video_lead_seconds": float(
+                getattr(
+                    self.settings, "vehicle_tracking_video_lead_seconds", 0.45
+                )
+            ),
+            "objects": objects,
+        }
+
+    def _resume_persisted_queue(self) -> None:
+        persisted_paths: list[Path] = []
+        with os.scandir(self._queue_dir) as entries:
+            for entry in entries:
+                if not entry.is_file() or not entry.name.endswith(".json"):
+                    continue
+                persisted_paths.append(Path(entry.path))
+
+        persisted_paths.sort(key=lambda path: path.stat().st_mtime_ns)
+        has_more = len(persisted_paths) > self.settings.ai_queue_max_items
+        selected = persisted_paths[: self.settings.ai_queue_max_items]
+
+        existing = []
+        invalid_count = 0
+        for path in selected:
+            try:
+                with path.open("r", encoding="utf-8") as queue_file:
+                    existing.append(json.load(queue_file))
+            except (OSError, ValueError, TypeError):
+                invalid_count += 1
+
+        existing.sort(key=lambda item: item.get("queued_at", ""))
+        for item in existing:
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                break
+
+        if has_more:
+            LOGGER.warning(
+                "Camera %s has more than %d persisted queue items; resuming %d",
+                self.camera.id,
+                self.settings.ai_queue_max_items,
+                len(existing),
+            )
+        if invalid_count:
+            LOGGER.warning(
+                "Camera %s skipped %d invalid persisted queue items",
+                self.camera.id,
+                invalid_count,
+            )
+
+    @staticmethod
+    def _remove_queue_files(*paths: Path) -> None:
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("Failed to remove queue file %s", path.name)
+
+    @staticmethod
+    def _expand_motion_box(
+        box: tuple[int, int, int, int],
+        frame_width: int,
+        frame_height: int,
+    ) -> tuple[int, int, int, int]:
+        """Expand a motion region so inference sees the whole object."""
+        x1, y1, x2, y2 = box
+        box_width = max(1, x2 - x1)
+        box_height = max(1, y2 - y1)
+        padding_x = max(64, round(box_width * 0.75))
+        padding_y = max(64, round(box_height * 0.75))
+        return (
+            max(0, x1 - padding_x),
+            max(0, y1 - padding_y),
+            min(frame_width, x2 + padding_x),
+            min(frame_height, y2 + padding_y),
+        )
+
     def get_queue_snapshot(self) -> list[dict[str, Any]]:
+        snapshot_getter = getattr(
+            self.processor, "active_track_snapshots", None
+        )
+        active_tracks = (
+            snapshot_getter(self.camera.id)
+            if callable(snapshot_getter)
+            else []
+        )
         with self._status_lock:
-            pending = list(self._queue.queue)
-            pending.sort(key=lambda x: x["queued_at"], reverse=True)
-            for p in pending:
-                p["status"] = "Đang chờ"
-                
-            snapshot = []
-            if self._processing_item:
-                snapshot.append(self._processing_item)
-            snapshot.extend(pending)
-            snapshot.extend(list(self._recent_items))
-            
-            return [
-                {
-                    "id": it["id"],
-                    "queued_at": it["queued_at"],
-                    "thumbnail": it["thumbnail"],
-                    "status": it.get("status", ""),
-                    "events_count": it.get("events_count", 0),
-                }
-                for it in snapshot
-            ][:12]
+            recent_items = list(self._recent_items)
+
+        snapshot = active_tracks + recent_items
+        return [
+            {
+                "id": item["id"],
+                "queued_at": item["queued_at"],
+                "thumbnail": item.get("thumbnail", ""),
+                "image_url": item.get("image_url", ""),
+                "status": item.get("status", ""),
+                "events_count": item.get("events_count", 0),
+                "plate": item.get("plate", ""),
+                "quality_score": item.get("quality_score"),
+                "plate_area_px": item.get("plate_area_px"),
+                "sharpness": item.get("sharpness"),
+                "track_hits": item.get("track_hits"),
+                "track_started_at": item.get("track_started_at"),
+                "track_ended_at": item.get("track_ended_at"),
+                "kind": item.get("kind", ""),
+            }
+            for item in snapshot
+        ][:12]
 
     def _update_status(self, **values: Any) -> None:
         with self._status_lock:
             self._status.update(values)
+
+    def _record_committed_events(self, events: list[dict[str, Any]]) -> None:
+        if not events:
+            return
+        with self._status_lock:
+            self._status["events_created"] += len(events)
+            self._status["last_event_at"] = events[-1]["captured_at"]
+            for event in events:
+                track_hits = int(event.get("track_hits", 1))
+                self._recent_items.appendleft(
+                    {
+                        "id": f"event-{event['id']}",
+                        "queued_at": event["captured_at"],
+                        "thumbnail": event.get("thumbnail", ""),
+                        "image_url": event.get("image_path", ""),
+                        "status": (
+                            f"Ảnh tốt nhất • {track_hits} khung"
+                        ),
+                        "events_count": 1,
+                        "plate": event.get("display_plate", ""),
+                        "quality_score": event.get("quality_score"),
+                        "plate_area_px": event.get("plate_area_px"),
+                        "sharpness": event.get("sharpness"),
+                        "track_hits": track_hits,
+                        "track_started_at": event.get("track_started_at"),
+                        "track_ended_at": event.get("track_ended_at"),
+                        "kind": "completed_track",
+                    }
+                )
+
+    def _persist_queue_item(self, item: dict[str, Any]) -> None:
+        json_path = Path(item["json_path"])
+        temporary_path = json_path.with_suffix(".json.tmp")
+        try:
+            temporary_path.write_text(
+                json.dumps(item, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            temporary_path.replace(json_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def _retry_or_quarantine(
+        self, item: dict[str, Any], error: Exception
+    ) -> None:
+        attempts = int(item.get("attempts", 0)) + 1
+        item["attempts"] = attempts
+        item["last_error"] = f"{type(error).__name__}: {error}"
+
+        if self._stop_event.is_set():
+            item["status"] = "Chờ khởi động lại"
+            return
+
+        if attempts <= self.settings.ai_queue_max_retries:
+            item["status"] = (
+                f"Thử lại {attempts}/{self.settings.ai_queue_max_retries}"
+            )
+            try:
+                self._persist_queue_item(item)
+                self._stop_event.wait(min(5.0, 0.5 * (2 ** (attempts - 1))))
+                self._queue.put_nowait(item)
+                return
+            except (OSError, queue.Full) as persist_error:
+                error = persist_error
+                item["last_error"] = (
+                    f"{type(persist_error).__name__}: {persist_error}"
+                )
+
+        quarantine_dir = (
+            Path(self.settings.data_dir) / "queue_quarantine" / self.camera.id
+        )
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        for key in ("full_frame_path", "roi_frame_path", "json_path"):
+            source = Path(item[key])
+            if not source.exists():
+                continue
+            destination = quarantine_dir / source.name
+            try:
+                source.replace(destination)
+            except OSError:
+                LOGGER.warning(
+                    "Failed to quarantine queue file %s", source.name
+                )
+
+        item["status"] = "Cách ly sau lỗi"
+        with self._status_lock:
+            self._recent_items.appendleft(item)
+        self._update_status(
+            last_error=f"Queue item {item['id']} quarantined: {error}"
+        )
+
+    def _flush_expired_tracks(self) -> None:
+        try:
+            events = self.processor.flush_expired(self.camera.id)
+            self._record_committed_events(events)
+        except Exception as exc:
+            LOGGER.exception(
+                "Failed to flush expired tracks for camera %s",
+                self.camera.id,
+            )
+            self._update_status(
+                last_error=f"Track flush error: {type(exc).__name__}: {exc}"
+            )
+
+    def _mark_file_completed(self) -> None:
+        self._file_completed = True
+        self._completion_marker.write_text(utc_now(), encoding="utf-8")
+        self._update_status(file_completed=True)
 
     def _run_consumer(self) -> None:
         while not self._stop_event.is_set():
@@ -543,84 +1200,77 @@ class RecognitionWorker:
             try:
                 item = self._queue.get(timeout=1.0)
             except queue.Empty:
+                self._flush_expired_tracks()
                 continue
-                
+
+            full_frame = None
+            roi_frame = None
             try:
                 full_frame = cv2.imread(item["full_frame_path"])
                 roi_frame = cv2.imread(item["roi_frame_path"])
-                
-                # Cleanup disk
-                try:
-                    os.remove(item["full_frame_path"])
-                    os.remove(item["roi_frame_path"])
-                    os.remove(item["json_path"])
-                except Exception:
-                    pass
-                
                 if full_frame is None or roi_frame is None:
-                    continue
-            except Exception:
+                    raise ValueError("Persisted queue frame is unreadable")
+            except Exception as exc:
+                self._retry_or_quarantine(item, exc)
+                self._queue.task_done()
                 continue
-                
+
             with self._status_lock:
                 item["status"] = "Đang phân tích AI..."
                 self._processing_item = item
-                
+
             try:
                 t0 = time.perf_counter()
-                events, raw_preds = self.processor.analyze_and_store(
-                    roi_frame, self.camera.name, self.camera.location, 
+                events, _ = self.processor.analyze_and_store(
+                    roi_frame,
+                    self.camera.id,
+                    self.camera.name,
+                    self.camera.location,
+                    captured_at=item.get("queued_at"),
                     full_frame_bgr=full_frame, 
                     roi_x_offset=item.get("roi_x_offset", 0),
                     roi_y_offset=item.get("roi_y_offset", 0)
                 )
                 t1 = time.perf_counter()
                 
-                # Update realtime tracking
-                LATEST_TRACKING_DATA[self.camera.id] = {
-                    "ts": time.time(),
-                    "width": full_frame.shape[1],
-                    "height": full_frame.shape[0],
-                    "fps": {
-                        "ai": round(self.ai_fps_counter.get_fps(), 1),
-                        "cam": round(self.stream_fps_counter.get_fps(), 1),
-                        "drops": round(self.drops_counter.get_fps(), 1)
-                    },
-                    "objects": [
-                        {
-                            "box": p.box,
-                            "label": p.display_plate or p.plate,
-                            "score": p.detection_confidence
-                        }
-                        for p in raw_preds
-                    ]
-                }
-                
                 with self._status_lock:
                     item["status"] = f"Hoàn thành ({int((t1-t0)*1000)}ms)"
                     item["events_count"] = len(events) if events else 0
-                    self._recent_items.appendleft(item)
                     self._processing_item = None
-                
+
+                self._remove_queue_files(
+                    Path(item["full_frame_path"]),
+                    Path(item["roi_frame_path"]),
+                    Path(item["json_path"]),
+                )
                 self.ai_fps_counter.tick()
-                
+
                 latency_ms = (t1 - t0) * 1000.0
                 status = self.status()
+                engine_stats = self.processor.engine.last_call_stats()
                 
                 current_latency = status.get("ai_latency_ms", 0.0)
                 new_latency = latency_ms if current_latency == 0.0 else (current_latency * 0.9 + latency_ms * 0.1)
                 
                 updates: dict[str, Any] = {
                     "ai_latency_ms": new_latency,
+                    "inference_wait_ms": engine_stats["wait_ms"],
+                    "inference_ms": engine_stats["inference_ms"],
+                    "inference_provider": self.processor.engine.provider,
+                    "model_version": self.processor.engine.model_version,
                     "last_error": None,
                 }
-                if events:
-                    updates["events_created"] = status["events_created"] + len(events)
-                    updates["last_event_at"] = events[-1]["captured_at"]
                 self._update_status(**updates)
+                self._record_committed_events(events)
             except Exception as exc:
                 LOGGER.exception("LPR Consumer processing failed")
+                self._retry_or_quarantine(item, exc)
                 self._update_status(last_error=f"LPR Error: {type(exc).__name__}: {exc}")
+            finally:
+                with self._status_lock:
+                    if self._processing_item is item:
+                        self._processing_item = None
+                self._queue.task_done()
 
     def _run_producer(self) -> None:
         self._update_status(running=True)
@@ -630,27 +1280,45 @@ class RecognitionWorker:
                     self._update_status(stream_connected=False)
                     self._stop_event.wait(0.5)
                     continue
+                if self._file_completed:
+                    break
                 self._capture_session()
+                if self._file_completed:
+                    break
                 if not self._stop_event.is_set():
                     self._stop_event.wait(self.settings.ai_reconnect_seconds)
         finally:
             self._update_status(running=False, stream_connected=False)
 
-    def _capture_session(self) -> None:
-        # Use go2rtc internal stream for OpenCV if it's not a file
+    def _capture_url(self) -> str:
         if self.camera.rtsp_url and self.camera.rtsp_url.startswith("file://"):
-            stream_url = self.camera.rtsp_url[7:]
-        else:
-            stream_url = f"{self.settings.go2rtc_url}/api/stream.mp4?src={self.camera.id}"
+            return self.camera.rtsp_url[7:]
+        base_url = self.settings.go2rtc_rtsp_base.rstrip("/")
+        return f"{base_url}/{self.camera.id}"
+
+    def _capture_session(self) -> None:
+        # Browser clients never receive this internal go2rtc RTSP URL.
+        stream_url = self._capture_url()
         
-        LOGGER.warning(f"Opening video capture for {self.camera.id} from {stream_url}")
-        
-        with _CAPTURE_LOCK:
-            if self.camera.rtsp_url and self.camera.rtsp_url.startswith("file://"):
-                capture = cv2.VideoCapture(stream_url)
-            else:
-                capture = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG)
-                capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        LOGGER.info("Opening AI video capture for camera %s", self.camera.id)
+
+        try:
+            with _CAPTURE_LOCK:
+                if self.camera.rtsp_url and self.camera.rtsp_url.startswith("file://"):
+                    capture = cv2.VideoCapture(stream_url)
+                else:
+                    capture = FFmpegMjpegCapture(stream_url, self.settings.ai_fps)
+        except (OSError, ValueError) as exc:
+            LOGGER.error(
+                "Failed to start decoder for camera %s: %s",
+                self.camera.id,
+                type(exc).__name__,
+            )
+            self._update_status(
+                stream_connected=False,
+                last_error="RTSP decoder could not start; retrying.",
+            )
+            return
             
         if not capture.isOpened():
             LOGGER.error(f"Failed to open capture for {self.camera.id} from {stream_url}")
@@ -661,30 +1329,27 @@ class RecognitionWorker:
             capture.release()
             return
 
+        with self._capture_lock:
+            self._active_capture = capture
+
         self._update_status(stream_connected=True, last_error=None)
         interval = 1.0 / self.settings.ai_fps
         next_inference = time.monotonic()
         failed_reads = 0
         video_start_time = time.monotonic()
+        is_file = self.camera.rtsp_url.startswith("file://")
         
         # Motion detection initialization
+        last_full_scan = float("-inf")
         motion_detector = cv2.createBackgroundSubtractorMOG2(history=50, varThreshold=30, detectShadows=False)
         
         try:
             while not self._stop_event.is_set() and self._enabled:
                 now = time.monotonic()
-                is_file = self.camera.rtsp_url.startswith("file://")
                 
-                if now < next_inference:
-                    if is_file:
-                        time.sleep(next_inference - now)
-                        now = time.monotonic()
-                    else:
-                        # Flush the buffer for live streams to prevent lag
-                        capture.grab()
-                        self.drops_counter.tick()
-                        time.sleep(0.01)
-                        continue
+                if is_file and now < next_inference:
+                    self._stop_event.wait(next_inference - now)
+                    now = time.monotonic()
                 
                 if is_file:
                     elapsed = now - video_start_time
@@ -693,7 +1358,10 @@ class RecognitionWorker:
                     fps = capture.get(cv2.CAP_PROP_FPS)
                     if fps > 0 and total_frames > 0:
                         duration_msec = (total_frames / fps) * 1000.0
-                        if target_msec > duration_msec:
+                        if target_msec >= duration_msec:
+                            if not self.settings.ai_file_loop:
+                                self._mark_file_completed()
+                                break
                             video_start_time = now
                             target_msec = 0.0
                         capture.set(cv2.CAP_PROP_POS_MSEC, target_msec)
@@ -701,6 +1369,9 @@ class RecognitionWorker:
                 ok, frame = capture.read()
                 if not ok or frame is None:
                     if is_file:
+                        if not self.settings.ai_file_loop:
+                            self._mark_file_completed()
+                            break
                         capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         video_start_time = time.monotonic()
                         continue
@@ -714,17 +1385,39 @@ class RecognitionWorker:
                         break
                     time.sleep(0.05)
                     continue
+                frame_captured_at = time.time()
+                now = time.monotonic()
                 self.stream_fps_counter.tick()
                 failed_reads = 0
 
+                if (
+                    not is_file
+                    and not getattr(capture, "is_rate_limited", False)
+                    and now < next_inference
+                ):
+                    self.drops_counter.tick()
+                    continue
+
+                now = time.monotonic()
                 next_inference = now + interval
                 try:
                     # 1. Downscale
                     height, width = frame.shape[:2]
                     if width > self.settings.ai_max_frame_width:
                         scale = self.settings.ai_max_frame_width / width
-                        frame = cv2.resize(frame, (self.settings.ai_max_frame_width, int(height * scale)))
+                        frame = cv2.resize(
+                            frame,
+                            (
+                                self.settings.ai_max_frame_width,
+                                int(height * scale),
+                            ),
+                        )
                         height, width = frame.shape[:2]
+
+                    self._detect_and_track_vehicles(
+                        frame,
+                        frame_captured_at=frame_captured_at,
+                    )
                     
                     # 2. ROI Cropping (discard top portion)
                     roi_y = int(height * self.settings.ai_roi_y_min_ratio)
@@ -743,17 +1436,29 @@ class RecognitionWorker:
                     contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     
                     bboxes = []
+                    minimum_motion_area = max(
+                        64.0,
+                        roi_frame.shape[0]
+                        * roi_frame.shape[1]
+                        * self.settings.ai_motion_min_area_ratio,
+                    )
                     for c in contours:
-                        if cv2.contourArea(c) > 2000:
+                        if cv2.contourArea(c) >= minimum_motion_area:
                             bboxes.append(cv2.boundingRect(c))
-                            
-                    if not bboxes:
+
+                    force_full_scan = (
+                        now - last_full_scan
+                        >= self.settings.ai_full_scan_interval_seconds
+                    )
+                    if force_full_scan:
+                        frame_h, frame_w = roi_frame.shape[:2]
+                        bboxes = [(0, 0, frame_w, frame_h)]
+                    elif not bboxes:
                         status = self.status()
                         self._update_status(
                             frames_processed=status["frames_processed"] + 1,
                             last_frame_at=utc_now()
                         )
-                        self.ai_fps_counter.tick()
                         next_inference = now + interval
                         continue
                         
@@ -774,14 +1479,16 @@ class RecognitionWorker:
                             
                     frame_h, frame_w = roi_frame.shape[:2]
                     
-                    padding = 5
                     for mb in merged_bboxes:
-                        mx1, my1, mx2, my2 = mb
-                        
-                        cx1 = max(0, mx1 - padding)
-                        cy1 = max(0, my1 - padding)
-                        cx2 = min(frame_w, mx2 + padding)
-                        cy2 = min(frame_h, my2 + padding)
+                        if self._queue.full():
+                            self.drops_counter.tick()
+                            break
+
+                        cx1, cy1, cx2, cy2 = self._expand_motion_box(
+                            mb,
+                            frame_w,
+                            frame_h,
+                        )
                         
                         crop = np.ascontiguousarray(roi_frame[cy1:cy2, cx1:cx2])
                         
@@ -799,9 +1506,6 @@ class RecognitionWorker:
                         roi_path = self._queue_dir / f"{item_id}_roi.jpg"
                         json_path = self._queue_dir / f"{item_id}.json"
                         
-                        EventProcessor._write_jpeg(full_path, frame, quality=85)
-                        EventProcessor._write_jpeg(roi_path, crop, quality=90)
-                        
                         item = {
                             "id": item_id,
                             "queued_at": utc_now(),
@@ -813,22 +1517,59 @@ class RecognitionWorker:
                             "thumbnail": thumb_b64
                         }
                         try:
-                            with open(json_path, "w", encoding="utf-8") as f:
-                                json.dump(item, f)
+                            EventProcessor._write_jpeg(full_path, frame, quality=85)
+                            EventProcessor._write_jpeg(roi_path, crop, quality=90)
+                            self._persist_queue_item(item)
                             self._queue.put_nowait(item)
+                            if force_full_scan:
+                                last_full_scan = now
                         except queue.Full:
+                            self._remove_queue_files(full_path, roi_path, json_path)
                             self.drops_counter.tick()
+                        except Exception:
+                            self._remove_queue_files(full_path, roi_path, json_path)
+                            raise
                     
                     status = self.status()
+                    scan_updates = {
+                        "full_scans": status.get("full_scans", 0)
+                        + (1 if force_full_scan else 0),
+                        "motion_scans": status.get("motion_scans", 0)
+                        + (0 if force_full_scan else 1),
+                    }
                     self._update_status(
                         frames_processed=status["frames_processed"] + 1,
                         last_frame_at=utc_now(),
                         last_error=None,
+                        **scan_updates,
                     )
                 except Exception as exc:  # keep the stream worker self-healing
                     LOGGER.exception("Recognition failed")
                     self._update_status(last_error=f"{type(exc).__name__}: {exc}")
                     next_inference = time.monotonic() + 15
         finally:
+            self._vehicle_tracker.reset()
+            stopped_at = time.time()
+            LATEST_TRACKING_DATA[self.camera.id] = {
+                "ts": stopped_at,
+                "captured_at": stopped_at,
+                "processed_at": stopped_at,
+                "width": 0,
+                "height": 0,
+                "fps": {"ai": 0.0, "cam": 0.0, "drops": 0.0},
+                "video_lead_seconds": float(
+                    getattr(
+                        self.settings, "vehicle_tracking_video_lead_seconds", 0.45
+                    )
+                ),
+                "objects": [],
+            }
+            self._update_status(tracked_vehicles=0)
             capture.release()
-            self._update_status(stream_connected=False)
+            with self._capture_lock:
+                if self._active_capture is capture:
+                    self._active_capture = None
+            self._update_status(
+                stream_connected=False,
+                file_completed=self._file_completed,
+            )

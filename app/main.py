@@ -19,85 +19,168 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from websockets.asyncio.client import connect as websocket_connect
 
-from pydantic import BaseModel
-
 from .config import settings
 from .database import EventDatabase, CameraRecord
 from .lpr import LprEngine
 from .plates import normalize_plate
 from .worker import EventProcessor, RecognitionWorker, LATEST_TRACKING_DATA
+from .vehicle import VehicleDetector
+from .schemas import CameraCreate, camera_to_public
 
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 LOGGER = logging.getLogger(__name__)
 
 settings.data_dir.mkdir(parents=True, exist_ok=True)
 settings.event_dir.mkdir(parents=True, exist_ok=True)
 (settings.data_dir / "videos").mkdir(parents=True, exist_ok=True)
+cv2.setNumThreads(settings.ai_cpu_threads)
 database = EventDatabase(settings.database_path)
-engine = LprEngine(settings.ai_min_detection_confidence)
+engine = LprEngine(
+    settings.ai_min_detection_confidence,
+    cpu_threads=settings.ai_cpu_threads,
+    device=settings.ai_device,
+)
 processor = EventProcessor(settings, database, engine)
+vehicle_detector = (
+    VehicleDetector(
+        settings.vehicle_model_path,
+        confidence_threshold=settings.vehicle_detection_confidence,
+        nms_threshold=settings.vehicle_nms_iou,
+        cpu_threads=settings.ai_cpu_threads,
+        device=settings.ai_device,
+    )
+    if settings.vehicle_detection_enabled
+    else None
+)
 workers: dict[str, RecognitionWorker] = {}
 ffmpeg_processes: dict[str, subprocess.Popen] = {}
 STATIC_DIR = Path(__file__).parent / "static"
 
 
-async def register_camera_to_go2rtc(camera_id: str, rtsp_url: str):
+async def register_camera_to_go2rtc(camera_id: str, rtsp_url: str) -> None:
     if rtsp_url.startswith("file://"):
         return
 
-    async with httpx.AsyncClient() as client:
+    timeout = httpx.Timeout(5.0, connect=3.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
         try:
-            await client.put(
+            response = await client.put(
                 f"{settings.go2rtc_url}/api/streams",
-                params={"src": rtsp_url, "name": camera_id}
+                params={"src": rtsp_url, "name": camera_id},
             )
-        except httpx.HTTPError:
-            LOGGER.warning(f"Failed to register camera {camera_id} to go2rtc")
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            LOGGER.warning(
+                "Failed to register camera %s to go2rtc (%s)",
+                camera_id,
+                type(exc).__name__,
+            )
+
+
+async def initialize_camera_worker(
+    camera: CameraRecord,
+) -> RecognitionWorker | None:
+    try:
+        await register_camera_to_go2rtc(camera.id, camera.rtsp_url)
+        worker = await asyncio.to_thread(
+            RecognitionWorker,
+            settings=settings,
+            processor=processor,
+            camera=camera,
+            vehicle_detector=vehicle_detector,
+        )
+        workers[camera.id] = worker
+        await asyncio.to_thread(worker.start)
+        return worker
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        LOGGER.exception("Failed to start camera worker %s", camera.id)
+        return None
+
+
+async def initialize_camera_workers(cameras: list[CameraRecord]) -> None:
+    await asyncio.gather(
+        *(initialize_camera_worker(camera) for camera in cameras),
+    )
+
 
 async def health_monitor_loop():
-    last_status = {}
+    last_status: dict[str, str] = {}
     while True:
-        try:
-            for cam_id, worker in workers.items():
+        for cam_id, worker in list(workers.items()):
+            try:
                 stat = worker.status()
                 now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
-                cam_fps = stat["fps"]["cam"]
-                ai_fps = stat["fps"]["ai"]
                 
+                last_frame_at = stat.get("last_frame_at")
+                frame_is_stale = False
+                if last_frame_at:
+                    captured = datetime.fromisoformat(last_frame_at)
+                    frame_is_stale = (
+                        datetime.now(timezone.utc) - captured
+                    ).total_seconds() > max(
+                        15.0,
+                        settings.ai_full_scan_interval_seconds * 3,
+                    )
+
                 status = "online"
-                if cam_fps == 0:
+                if stat.get("file_completed"):
+                    status = "completed"
+                elif not stat.get("stream_connected"):
                     status = "offline"
-                elif ai_fps == 0:
-                    status = "no_ai"
+                elif stat.get("model_error") or stat.get("vehicle_model_error"):
+                    status = "ai_error"
+                elif frame_is_stale:
+                    status = "stalled"
                     
                 # Only log if status changed or it's the first log
                 if last_status.get(cam_id) != status:
-                    database.add_health_log(cam_id, status, now)
+                    await asyncio.to_thread(
+                        database.add_health_log,
+                        cam_id,
+                        status,
+                        now,
+                    )
                     last_status[cam_id] = status
-        except Exception as e:
-            LOGGER.error(f"Health monitor error: {e}")
+            except Exception:
+                LOGGER.exception("Health monitor failed for camera %s", cam_id)
         await asyncio.sleep(15)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    cameras = [
+        CameraRecord(**camera)
+        for camera in database.list_cameras()
+    ]
+    initializer_task = asyncio.create_task(
+        initialize_camera_workers(cameras),
+        name="camera-worker-initializer",
+    )
     monitor_task = asyncio.create_task(health_monitor_loop())
-    cameras = database.list_cameras()
-    for cam_dict in cameras:
-        cam = CameraRecord(**cam_dict)
-        await register_camera_to_go2rtc(cam.id, cam.rtsp_url)
-        w = RecognitionWorker(settings, processor, cam)
-        workers[cam.id] = w
-        w.start()
     try:
         yield
     finally:
+        initializer_task.cancel()
         monitor_task.cancel()
-        for w in workers.values():
-            w.stop()
+        await asyncio.gather(
+            initializer_task,
+            monitor_task,
+            return_exceptions=True,
+        )
+        active_workers = list(workers.values())
+        workers.clear()
+        await asyncio.gather(
+            *(asyncio.to_thread(worker.stop) for worker in active_workers),
+            return_exceptions=True,
+        )
         for p in ffmpeg_processes.values():
             p.terminate()
 
@@ -124,9 +207,33 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(SecurityHeadersMiddleware)
 
 
-@app.api_route("/go2rtc/{path:path}", methods=["GET", "POST"], include_in_schema=False)
+def _camera_id_is_registered(camera_id: str | None) -> bool:
+    if not camera_id:
+        return False
+    return any(
+        camera["id"] == camera_id
+        for camera in database.list_cameras()
+    )
+
+
+GO2RTC_PLAYER_ASSETS = frozenset({
+    "stream.html",
+    "video-stream.js",
+    "video-rtc.js",
+})
+
+
+@app.get("/go2rtc/{path:path}", include_in_schema=False)
 async def go2rtc_http_proxy(path: str, request: Request) -> Response:
     """Same-origin proxy for go2rtc's player assets and restricted HTTP API."""
+    if path not in GO2RTC_PLAYER_ASSETS:
+        raise HTTPException(status_code=404, detail="Not found")
+    if (
+        path == "stream.html"
+        and not _camera_id_is_registered(request.query_params.get("src"))
+    ):
+        raise HTTPException(status_code=404, detail="Camera not found")
+
     target = f"{settings.go2rtc_url}/{path}"
     if request.url.query:
         target = f"{target}?{request.url.query}"
@@ -160,6 +267,10 @@ async def go2rtc_http_proxy(path: str, request: Request) -> Response:
 @app.websocket("/go2rtc/api/ws")
 async def go2rtc_websocket_proxy(client_socket: WebSocket) -> None:
     """Relay go2rtc signaling/media WebSockets without exposing its API port."""
+    if not _camera_id_is_registered(client_socket.query_params.get("src")):
+        await client_socket.close(code=1008, reason="Camera not found")
+        return
+
     await client_socket.accept()
     target = settings.go2rtc_url.replace("http://", "ws://", 1) + "/api/ws"
     if client_socket.url.query:
@@ -225,14 +336,9 @@ async def health() -> dict:
 def public_config() -> dict:
     return {
         "timezone": settings.app_timezone,
-        "cameras": database.list_cameras(),
+        "cameras": [camera_to_public(camera) for camera in database.list_cameras()],
     }
 
-
-class CameraCreate(BaseModel):
-    name: str
-    location: str
-    rtsp_url: str
 
 @app.post("/api/events/clear")
 def clear_events() -> dict:
@@ -255,11 +361,13 @@ async def camera_tracking_ws(websocket: WebSocket, camera_id: str):
 
 @app.get("/api/cameras")
 def get_cameras() -> dict:
-    return {"items": database.list_cameras()}
+    return {
+        "items": [camera_to_public(camera) for camera in database.list_cameras()]
+    }
 
 @app.post("/api/cameras")
 async def add_camera(data: CameraCreate) -> dict:
-    cam_id = f"cam_{uuid.uuid4().hex[:8]}"
+    cam_id = str(uuid.uuid4())
     cam = CameraRecord(
         id=cam_id,
         name=data.name,
@@ -267,11 +375,13 @@ async def add_camera(data: CameraCreate) -> dict:
         rtsp_url=data.rtsp_url
     )
     database.add_camera(cam)
-    await register_camera_to_go2rtc(cam.id, cam.rtsp_url)
-    w = RecognitionWorker(settings, processor, cam)
-    workers[cam.id] = w
-    w.start()
-    return {"status": "ok", "camera": asdict(cam) if hasattr(cam, '__dataclass_fields__') else cam.__dict__}
+    worker = await initialize_camera_worker(cam)
+    if worker is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Camera was saved, but its worker failed to start",
+        )
+    return {"status": "ok", "camera": camera_to_public(asdict(cam))}
 
 import shutil
 import uuid
@@ -282,7 +392,7 @@ async def upload_camera(
     location: Annotated[str, Form()],
     video: UploadFile = File(...)
 ) -> dict:
-    camera_id = f"cam_{uuid.uuid4().hex[:8]}"
+    camera_id = str(uuid.uuid4())
     video_dir = settings.data_dir / "videos"
     video_dir.mkdir(parents=True, exist_ok=True)
     
@@ -294,9 +404,6 @@ async def upload_camera(
     # For go2rtc to serve local files dynamically, we push via ffmpeg subprocess
     rtsp_url = f"file:///data/videos/{camera_id}.mp4"
     
-    # Register to go2rtc
-    await register_camera_to_go2rtc(camera_id, rtsp_url)
-
     record = CameraRecord(
         id=camera_id,
         name=name,
@@ -305,18 +412,24 @@ async def upload_camera(
     )
     database.add_camera(record)
 
-    worker = RecognitionWorker(settings, processor, record)
-    workers[camera_id] = worker
-    worker.start()
+    worker = await initialize_camera_worker(record)
+    if worker is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Video was saved, but its worker failed to start",
+        )
 
-    return {"status": "success", "camera": {"id": camera_id, "name": name, "location": location, "rtsp_url": rtsp_url}}
+    return {
+        "status": "success",
+        "camera": camera_to_public(asdict(record)),
+    }
 
 @app.delete("/api/cameras/{camera_id}")
 async def delete_camera(camera_id: str) -> dict:
     database.delete_camera(camera_id)
-    if camera_id in workers:
-        workers[camera_id].stop()
-        del workers[camera_id]
+    worker = workers.pop(camera_id, None)
+    if worker:
+        await asyncio.to_thread(worker.stop)
         
     if camera_id in ffmpeg_processes:
         ffmpeg_processes[camera_id].terminate()
@@ -397,8 +510,8 @@ async def recognize_image(
         raise HTTPException(status_code=413, detail="Kích thước ảnh vượt quá 8000 px")
 
     try:
-        events = await asyncio.to_thread(
-            processor.analyze_and_store, frame, "Upload", "Manual", allow_duplicates=True
+        events, _ = await asyncio.to_thread(
+            processor.analyze_image_and_store, frame
         )
     except Exception as exc:
         LOGGER.exception("Manual image recognition failed")
@@ -416,15 +529,27 @@ def favicon() -> FileResponse:
 
 app.mount("/videos", StaticFiles(directory="/data/videos"), name="videos")
 app.mount("/media", StaticFiles(directory=settings.event_dir), name="media")
+
+
+@app.get("/api/cameras/timeline")
+async def get_health_timeline(
+    hours: int = Query(default=24, ge=1, le=168),
+) -> dict:
+    date_from = (
+        datetime.now(timezone.utc) - timedelta(hours=hours)
+    ).isoformat(timespec="milliseconds")
+    camera_ids = list(workers)
+    timelines = await asyncio.gather(
+        *(
+            asyncio.to_thread(
+                database.get_health_timeline,
+                camera_id,
+                date_from,
+            )
+            for camera_id in camera_ids
+        )
+    )
+    return dict(zip(camera_ids, timelines, strict=True))
+
+
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
-
-
-@app.get('/api/cameras/timeline')
-async def get_health_timeline(hours: int = 24):
-    from datetime import datetime, timedelta, timezone
-    date_from = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec='milliseconds')
-    result = {}
-    for cam_id in workers.keys():
-        result[cam_id] = database.get_health_timeline(cam_id, date_from)
-    return result
-
