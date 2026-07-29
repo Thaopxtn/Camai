@@ -24,7 +24,7 @@ from .database import EventDatabase, CameraRecord
 from .lpr import LprEngine
 from .plates import normalize_plate
 from .worker import EventProcessor, RecognitionWorker, LATEST_TRACKING_DATA
-from .vehicle import VehicleDetector
+from .vehicle import UltralyticsVehicleDetector
 from .schemas import CameraCreate, camera_to_public
 
 
@@ -48,12 +48,15 @@ engine = LprEngine(
 )
 processor = EventProcessor(settings, database, engine)
 vehicle_detector = (
-    VehicleDetector(
+    UltralyticsVehicleDetector(
         settings.vehicle_model_path,
         confidence_threshold=settings.vehicle_detection_confidence,
         nms_threshold=settings.vehicle_nms_iou,
         cpu_threads=settings.ai_cpu_threads,
         device=settings.ai_device,
+        image_size=settings.vehicle_detection_image_size,
+        max_detections=settings.vehicle_max_detections,
+        half_precision=settings.vehicle_half_precision,
     )
     if settings.vehicle_detection_enabled
     else None

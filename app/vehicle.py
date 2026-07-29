@@ -347,6 +347,226 @@ class VehicleDetector:
         )
 
 
+class UltralyticsVehicleDetector(VehicleDetector):
+    """Ultralytics YOLO detector with serialized multi-camera inference."""
+
+    MODEL_VERSION = "ultralytics-yolo26"
+
+    def __init__(
+        self,
+        model_path: Path,
+        *,
+        confidence_threshold: float = 0.25,
+        nms_threshold: float = 0.45,
+        cpu_threads: int = 2,
+        device: str = "auto",
+        image_size: int = 960,
+        max_detections: int = 300,
+        half_precision: bool = True,
+    ) -> None:
+        super().__init__(
+            model_path,
+            confidence_threshold=confidence_threshold,
+            nms_threshold=nms_threshold,
+            cpu_threads=cpu_threads,
+            device=device,
+        )
+        if image_size < 320 or image_size > 2560:
+            raise ValueError("image_size must be between 320 and 2560")
+        if max_detections < 1 or max_detections > 3000:
+            raise ValueError("max_detections must be between 1 and 3000")
+        self.image_size = image_size
+        self.max_detections = max_detections
+        self.half_precision = half_precision
+        self._model: Any | None = None
+        self._model_lock = threading.Lock()
+        self._resolved_device: int | str = "cpu"
+        self._ultralytics_version = "not-loaded"
+
+    @property
+    def ready(self) -> bool:
+        return self._model is not None
+
+    @property
+    def model_version(self) -> str:
+        return (
+            f"{self.MODEL_VERSION};package={self._ultralytics_version};"
+            f"weights={self.model_path.name};provider={self.provider}"
+        )
+
+    def _select_device(self, torch_module: Any) -> int | str:
+        cuda_available = bool(torch_module.cuda.is_available())
+        if self.device == "cuda" and not cuda_available:
+            raise RuntimeError("CUDA was requested but is not available to PyTorch")
+        if self.device in {"auto", "cuda"} and cuda_available:
+            return 0
+        return "cpu"
+
+    def _create_model(self) -> Any:
+        import torch
+        import ultralytics
+        from ultralytics import YOLO
+
+        self._resolved_device = self._select_device(torch)
+        if self._resolved_device == "cpu":
+            torch.set_num_threads(self.cpu_threads)
+        else:
+            torch.backends.cudnn.benchmark = True
+        self._ultralytics_version = ultralytics.__version__
+        return YOLO(str(self.model_path), task="detect")
+
+    def _get_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+        with self._model_lock:
+            if self._model is not None:
+                return self._model
+            try:
+                self._model = self._create_model()
+                device_label = (
+                    "cuda:0" if self._resolved_device == 0 else "cpu"
+                )
+                self.provider = f"ultralytics:{device_label}"
+                self.last_error = None
+                LOGGER.info(
+                    "Ultralytics vehicle detector %s loaded on %s",
+                    self.model_path.name,
+                    device_label,
+                )
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                raise
+        return self._model
+
+    @staticmethod
+    def _as_numpy(value: Any) -> np.ndarray:
+        if hasattr(value, "detach"):
+            value = value.detach()
+        if hasattr(value, "cpu"):
+            value = value.cpu()
+        if hasattr(value, "numpy"):
+            value = value.numpy()
+        return np.asarray(value)
+
+    def _to_ultralytics_detections(
+        self,
+        result: Any,
+        frame_width: int,
+        frame_height: int,
+    ) -> list[VehicleDetection]:
+        boxes = getattr(result, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return []
+
+        coordinates = self._as_numpy(boxes.xyxy).reshape(-1, 4)
+        scores = self._as_numpy(boxes.conf).reshape(-1)
+        class_ids = self._as_numpy(boxes.cls).astype(np.int64).reshape(-1)
+        detections: list[VehicleDetection] = []
+        for coordinates_row, score, class_id in zip(
+            coordinates,
+            scores,
+            class_ids,
+            strict=True,
+        ):
+            class_id_value = int(class_id)
+            if class_id_value not in self.VEHICLE_CLASSES:
+                continue
+            x1, y1, x2, y2 = coordinates_row
+            clipped = (
+                max(0, min(frame_width, int(round(float(x1))))),
+                max(0, min(frame_height, int(round(float(y1))))),
+                max(0, min(frame_width, int(round(float(x2))))),
+                max(0, min(frame_height, int(round(float(y2))))),
+            )
+            if clipped[2] - clipped[0] < 4 or clipped[3] - clipped[1] < 4:
+                continue
+            detections.append(
+                VehicleDetection(
+                    box=clipped,
+                    class_id=class_id_value,
+                    category=self.VEHICLE_CLASSES[class_id_value],
+                    score=float(score),
+                )
+            )
+        return detections[: self.max_detections]
+
+    def _predict_ultralytics(
+        self,
+        model: Any,
+        frame_bgr: np.ndarray,
+    ) -> list[Any]:
+        return model.predict(
+            source=frame_bgr,
+            device=self._resolved_device,
+            imgsz=self.image_size,
+            conf=self.confidence_threshold,
+            iou=self.nms_threshold,
+            classes=list(self.VEHICLE_CLASSES),
+            max_det=self.max_detections,
+            quantize=(
+                16
+                if self.half_precision and self._resolved_device != "cpu"
+                else 32
+            ),
+            agnostic_nms=True,
+            verbose=False,
+        )
+
+    def predict(self, frame_bgr: np.ndarray) -> list[VehicleDetection]:
+        if frame_bgr is None:
+            return []
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+            raise ValueError("Expected a BGR image with shape (height, width, 3)")
+        if frame_bgr.shape[0] == 0 or frame_bgr.shape[1] == 0:
+            return []
+
+        contiguous_frame = np.ascontiguousarray(frame_bgr)
+        model = self._get_model()
+        request_started = time.perf_counter()
+        with self._predict_condition:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._predict_condition.wait_for(
+                lambda: ticket == self._serving_ticket
+            )
+        inference_started = time.perf_counter()
+        try:
+            try:
+                results = self._predict_ultralytics(model, contiguous_frame)
+            except Exception:
+                if self.device != "auto" or self._resolved_device == "cpu":
+                    raise
+                LOGGER.warning(
+                    "Ultralytics CUDA inference failed; falling back to CPU",
+                    exc_info=True,
+                )
+                self._resolved_device = "cpu"
+                self.provider = "ultralytics:cpu-fallback"
+                results = self._predict_ultralytics(model, contiguous_frame)
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            inference_finished = time.perf_counter()
+            self._thread_stats.value = {
+                "wait_ms": (inference_started - request_started) * 1000.0,
+                "inference_ms": (inference_finished - inference_started)
+                * 1000.0,
+            }
+            with self._predict_condition:
+                self._serving_ticket += 1
+                self._predict_condition.notify_all()
+
+        if not results:
+            return []
+        return self._to_ultralytics_detections(
+            results[0],
+            frame_bgr.shape[1],
+            frame_bgr.shape[0],
+        )
+
+
 @dataclass(slots=True)
 class _VehicleTrack:
     track_id: int
