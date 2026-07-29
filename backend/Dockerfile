@@ -12,7 +12,10 @@ RUN apt-get update \
 WORKDIR /srv/camai
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir \
+        torch==2.12.1 torchvision==0.27.1 \
+        --index-url https://download.pytorch.org/whl/cu126 \
+    && pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY tests ./tests

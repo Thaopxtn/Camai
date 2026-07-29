@@ -1,10 +1,17 @@
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 import numpy as np
 
-from app.vehicle import VehicleDetection, VehicleDetector, VehicleTracker
+from app.vehicle import (
+    UltralyticsVehicleDetector,
+    VehicleDetection,
+    VehicleDetector,
+    VehicleTracker,
+)
 
 
 def _detection(
@@ -57,6 +64,90 @@ class VehicleDetectorTest(TestCase):
                 detector.predict(np.zeros((32, 32, 3), dtype=np.uint8))
 
             self.assertIn("Vehicle model not found", detector.last_error)
+
+
+class _FakeBoxes:
+    def __init__(self) -> None:
+        self.xyxy = np.array(
+            [[-5.0, 10.0, 210.0, 90.0], [20.0, 20.0, 50.0, 70.0]],
+            dtype=np.float32,
+        )
+        self.conf = np.array([0.91, 0.95], dtype=np.float32)
+        self.cls = np.array([2, 0], dtype=np.float32)
+
+    def __len__(self) -> int:
+        return len(self.conf)
+
+
+class _FakeUltralyticsModel:
+    def __init__(self) -> None:
+        self.kwargs = None
+
+    def predict(self, **kwargs):
+        self.kwargs = kwargs
+        return [SimpleNamespace(boxes=_FakeBoxes())]
+
+
+class UltralyticsVehicleDetectorTest(TestCase):
+    def test_auto_device_prefers_cuda(self) -> None:
+        detector = UltralyticsVehicleDetector(Path("yolo26s.pt"))
+        torch_module = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True)
+        )
+
+        self.assertEqual(detector._select_device(torch_module), 0)
+
+    def test_explicit_cuda_requires_available_gpu(self) -> None:
+        detector = UltralyticsVehicleDetector(
+            Path("yolo26s.pt"),
+            device="cuda",
+        )
+        torch_module = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False)
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "CUDA"):
+            detector._select_device(torch_module)
+
+    def test_predict_filters_classes_clips_boxes_and_uses_fp16(self) -> None:
+        detector = UltralyticsVehicleDetector(
+            Path("yolo26s.pt"),
+            confidence_threshold=0.12,
+            image_size=960,
+            max_detections=300,
+        )
+        model = _FakeUltralyticsModel()
+        detector._model = model
+        detector._resolved_device = 0
+        detector.provider = "ultralytics:cuda:0"
+
+        detections = detector.predict(
+            np.zeros((100, 200, 3), dtype=np.uint8)
+        )
+
+        self.assertEqual(len(detections), 1)
+        self.assertEqual(detections[0].box, (0, 10, 200, 90))
+        self.assertEqual(detections[0].class_id, 2)
+        self.assertEqual(detections[0].category, "\u00d4 t\u00f4")
+        self.assertAlmostEqual(detections[0].score, 0.91, places=5)
+        self.assertEqual(model.kwargs["device"], 0)
+        self.assertEqual(model.kwargs["imgsz"], 960)
+        self.assertEqual(model.kwargs["conf"], 0.12)
+        self.assertEqual(model.kwargs["quantize"], 16)
+        self.assertEqual(model.kwargs["classes"], [1, 2, 3, 5, 7])
+        self.assertTrue(detector.ready)
+
+    def test_model_load_error_is_reported_lazily(self) -> None:
+        detector = UltralyticsVehicleDetector(Path("missing.pt"))
+        with patch.object(
+            detector,
+            "_create_model",
+            side_effect=FileNotFoundError("missing model"),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                detector.predict(np.zeros((32, 32, 3), dtype=np.uint8))
+
+        self.assertIn("missing model", detector.last_error)
 
 
 class VehicleTrackerTest(TestCase):

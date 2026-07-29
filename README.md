@@ -159,6 +159,11 @@ AI_FPS=2
 AI_FULL_SCAN_INTERVAL_SECONDS=2
 AI_MOTION_MIN_AREA_RATIO=0.001
 AI_TRACK_TIMEOUT_SECONDS=1.5
+VEHICLE_MODEL_PATH=/root/.cache/camai/yolo26s.pt
+VEHICLE_DETECTION_CONFIDENCE=0.12
+VEHICLE_DETECTION_IMAGE_SIZE=960
+VEHICLE_MAX_DETECTIONS=300
+VEHICLE_HALF_PRECISION=true
 AI_RESUME_QUEUE=true
 AI_QUEUE_MAX_RETRIES=3
 AI_FILE_LOOP=false
@@ -168,6 +173,8 @@ Queue được lưu trong `data/queue/`. Mục chỉ bị xóa sau khi xử lý 
 lỗi tạm thời được retry có backoff, còn mục hỏng quá giới hạn được chuyển vào
 `data/queue_quarantine/`. Video tải lên chạy một lượt mặc định để không tạo sự
 kiện lặp vô hạn.
+
+Ultralytics được dùng theo giấy phép Enterprise của đơn vị vận hành. Không lưu khóa, hợp đồng hoặc thông tin giấy phép trong repository.
 
 Chạy smoke benchmark có thể lặp lại trên video đã chép vào `data/`:
 

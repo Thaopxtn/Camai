@@ -1,17 +1,25 @@
 # Third-party notices
 
-## YOLOX-S
+## Ultralytics YOLO26-S
 
-CamAI can use the official YOLOX-S ONNX model for live vehicle
-detection.
+The root MVP uses `ultralytics==8.4.110` with the official
+`yolo26s.pt` weights for live vehicle detection.
 
-- Project: https://github.com/Megvii-BaseDetection/YOLOX
-- Model release:
-  https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx
-- Copyright: Megvii, Inc. and its affiliates
-- Project license: Apache License 2.0
-- Local SHA-256:
-  `c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063`
+- Project: https://github.com/ultralytics/ultralytics
+- Documentation: https://docs.ultralytics.com/models/yolo26/
+- Runtime package: `ultralytics==8.4.110`
+- Default weights: `yolo26s.pt`
+- Deployment license: a commercial Ultralytics license, confirmed as
+  purchased by the CamAI operator. The agreement, license documents,
+  and credentials are not stored in this repository.
 
-The model is stored under the ignored `model-cache/` directory and is
-not committed to this repository.
+The weights are downloaded at runtime to the ignored `model-cache/`
+directory and are not committed to this repository. Anyone deploying a
+separate copy must hold suitable Ultralytics rights or comply with the
+applicable open-source license.
+
+## Legacy YOLOX-S rollback adapter
+
+The Apache-2.0 YOLOX-S adapter remains in the source temporarily for a
+controlled rollback and benchmark comparison. It is not selected by the
+root MVP configuration after the Ultralytics migration.
