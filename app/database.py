@@ -28,6 +28,24 @@ class CameraRecord:
     name: str
     location: str
     rtsp_url: str
+    nvr_id: str | None = None
+    channel: int | None = None
+    stream_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NvrRecord:
+    id: str
+    name: str
+    vendor: str
+    host: str
+    http_port: int
+    tcp_port: int
+    rtsp_port: int
+    username: str
+    password: str
+    status: str = "offline"
+
 
 
 class EventDatabase:
@@ -79,7 +97,23 @@ class EventDatabase:
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     location TEXT NOT NULL,
-                    rtsp_url TEXT NOT NULL
+                    rtsp_url TEXT NOT NULL,
+                    nvr_id TEXT,
+                    channel INTEGER,
+                    stream_key TEXT
+                );
+                
+                CREATE TABLE IF NOT EXISTS nvrs (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    vendor TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    http_port INTEGER NOT NULL,
+                    tcp_port INTEGER NOT NULL,
+                    rtsp_port INTEGER NOT NULL,
+                    username TEXT NOT NULL,
+                    password TEXT NOT NULL,
+                    status TEXT NOT NULL
                 );
                 
                 CREATE TABLE IF NOT EXISTS camera_health_logs (
@@ -92,6 +126,12 @@ class EventDatabase:
                     ON camera_health_logs(camera_id, timestamp);
                 """
             )
+            # Safe migrations for existing cameras table
+            for col in ["nvr_id TEXT", "channel INTEGER", "stream_key TEXT"]:
+                try:
+                    connection.execute(f"ALTER TABLE cameras ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass
 
     def insert(self, event: EventRecord) -> int:
         values = asdict(event)
@@ -235,7 +275,10 @@ class EventDatabase:
         values = asdict(camera)
         with self._lock, self._connection() as connection:
             connection.execute(
-                "INSERT INTO cameras (id, name, location, rtsp_url) VALUES (:id, :name, :location, :rtsp_url)",
+                """
+                INSERT INTO cameras (id, name, location, rtsp_url, nvr_id, channel, stream_key)
+                VALUES (:id, :name, :location, :rtsp_url, :nvr_id, :channel, :stream_key)
+                """,
                 values
             )
 
@@ -252,4 +295,34 @@ class EventDatabase:
         with self._lock, self._connection() as connection:
             row = connection.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,)).fetchone()
             return dict(row) if row else None
+
+    def add_nvr(self, nvr: NvrRecord) -> None:
+        values = asdict(nvr)
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO nvrs (id, name, vendor, host, http_port, tcp_port, rtsp_port, username, password, status)
+                VALUES (:id, :name, :vendor, :host, :http_port, :tcp_port, :rtsp_port, :username, :password, :status)
+                """,
+                values
+            )
+
+    def list_nvrs(self) -> list[dict[str, Any]]:
+        with self._lock, self._connection() as connection:
+            rows = connection.execute("SELECT * FROM nvrs ORDER BY name ASC").fetchall()
+            return [dict(row) for row in rows]
+
+    def delete_nvr(self, nvr_id: str) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute("DELETE FROM nvrs WHERE id = ?", (nvr_id,))
+
+    def get_nvr(self, nvr_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connection() as connection:
+            row = connection.execute("SELECT * FROM nvrs WHERE id = ?", (nvr_id,)).fetchone()
+            return dict(row) if row else None
+
+    def update_nvr_status(self, nvr_id: str, status: str) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute("UPDATE nvrs SET status = ? WHERE id = ?", (status, nvr_id))
+
 

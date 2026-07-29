@@ -88,6 +88,10 @@
             <div class="header" style="display: flex; justify-content: space-between; align-items: center; padding-left: 10px;">
               <h2 style="margin: 0; font-size: 20px;">Danh sách Camera</h2>
               <div style="display: flex; gap: 12px;">
+                <button class="secondary-button" id="manage-nvr-btn" type="button" style="padding: 8px 16px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.05); color: white; cursor: pointer; display: flex; align-items: center; gap: 8px;">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                  Quản lý NVR
+                </button>
                 <button class="secondary-button" id="open-timeline-btn" type="button" style="padding: 8px 16px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.05); color: white; cursor: pointer; display: flex; align-items: center; gap: 8px;">
                   <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3 3v18h18M7 14l4-4 4 4 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                   Biểu đồ hoạt động
@@ -198,6 +202,7 @@
         <h3>Thêm Camera Mới</h3>
         <div class="tabs" style="display: flex; gap: 8px; margin-bottom: 12px;">
           <button type="button" class="tab-btn active" data-tab="rtsp">Link RTSP</button>
+          <button type="button" class="tab-btn" data-tab="nvr">Từ NVR</button>
           <button type="button" class="tab-btn" data-tab="upload">Tải lên Video</button>
         </div>
         
@@ -214,6 +219,18 @@
           Link RTSP:
           <input type="url" name="rtsp_url" id="rtsp_url_input" required placeholder="rtsp://admin:123456@192.168.1.10:554/cam/realmonitor?channel=1&subtype=0">
         </label>
+
+        <div id="nvr-input-group" style="display: none; width: 100%; flex-direction: column; gap: 12px;">
+          <label>
+            Chọn NVR:
+            <select name="nvr_id" id="camera_nvr_select"></select>
+          </label>
+          <button type="button" class="secondary-button" id="scan-nvr-channels-btn">Quét kênh</button>
+          <label>
+            Chọn Kênh:
+            <select name="channel" id="camera_channel_select"></select>
+          </label>
+        </div>
         
         <label id="upload-input-group" style="display: none; width: 100%;">
           Tệp Video (MP4):
@@ -231,6 +248,59 @@
         </div>
       </form>
     </dialog>
+
+    <dialog id="nvr-modal" class="modal" style="width: 700px; max-width: 90vw;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+        <h3 style="margin: 0;">Quản lý NVR</h3>
+        <button type="button" class="close-btn" onclick="document.getElementById('nvr-modal').close()">✕</button>
+      </div>
+      <div style="display: flex; justify-content: flex-end; margin-bottom: 12px;">
+        <button type="button" class="primary-button" id="add-nvr-btn">Thêm NVR</button>
+      </div>
+      <table style="width: 100%; text-align: left; border-collapse: collapse; margin-bottom: 12px;">
+        <thead>
+          <tr style="border-bottom: 1px solid rgba(255,255,255,0.1);">
+            <th style="padding: 8px;">Tên</th>
+            <th style="padding: 8px;">Host</th>
+            <th style="padding: 8px;">Hãng</th>
+            <th style="padding: 8px;">Trạng thái</th>
+            <th style="padding: 8px;">Hành động</th>
+          </tr>
+        </thead>
+        <tbody id="nvr-table-body">
+        </tbody>
+      </table>
+    </dialog>
+
+    <dialog id="nvr-form-modal" class="modal">
+      <form method="dialog" id="nvr-form">
+        <h3>Thêm NVR Mới</h3>
+        <label>Tên NVR: <input type="text" name="name" required></label>
+        <label>Hãng (vendor):
+          <select name="vendor" required>
+            <option value="dahua">Dahua</option>
+            <option value="hikvision">Hikvision</option>
+            <option value="kbvision">KBVision</option>
+            <option value="vantech">Vantech</option>
+          </select>
+        </label>
+        <label>Địa chỉ IP (Host): <input type="text" name="host" required></label>
+        <div style="display: flex; gap: 8px;">
+          <label style="flex: 1;">HTTP Port: <input type="number" name="http_port" value="80" required></label>
+          <label style="flex: 1;">TCP Port: <input type="number" name="tcp_port" value="37777" required></label>
+          <label style="flex: 1;">RTSP Port: <input type="number" name="rtsp_port" value="554" required></label>
+        </div>
+        <div style="display: flex; gap: 8px;">
+          <label style="flex: 1;">Tài khoản: <input type="text" name="username" required></label>
+          <label style="flex: 1;">Mật khẩu: <input type="password" name="password" required></label>
+        </div>
+        <div class="modal-actions" style="margin-top: 16px;">
+          <button type="button" class="secondary-button" onclick="document.getElementById('nvr-form-modal').close()">Hủy</button>
+          <button type="submit" class="primary-button">Lưu NVR</button>
+        </div>
+      </form>
+    </dialog>
+
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 

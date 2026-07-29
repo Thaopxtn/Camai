@@ -30,8 +30,18 @@ const elements = {
   cameraForm: document.querySelector("#camera-form"),
   rtspInputGroup: document.querySelector("#rtsp-input-group"),
   uploadInputGroup: document.querySelector("#upload-input-group"),
+  nvrInputGroup: document.querySelector("#nvr-input-group"),
   rtspUrlInput: document.querySelector("#rtsp_url_input"),
   videoFileInput: document.querySelector("#video_file_input"),
+  cameraNvrSelect: document.querySelector("#camera_nvr_select"),
+  cameraChannelSelect: document.querySelector("#camera_channel_select"),
+  scanNvrChannelsBtn: document.querySelector("#scan-nvr-channels-btn"),
+  manageNvrBtn: document.querySelector("#manage-nvr-btn"),
+  nvrModal: document.querySelector("#nvr-modal"),
+  nvrFormModal: document.querySelector("#nvr-form-modal"),
+  nvrForm: document.querySelector("#nvr-form"),
+  nvrTableBody: document.querySelector("#nvr-table-body"),
+  addNvrBtn: document.querySelector("#add-nvr-btn"),
   submitBtn: document.querySelector("#camera-submit-btn"),
   cameraFilter: document.querySelector("#camera-filter"),
   vehicleTypeFilter: document.querySelector("#vehicle-type-filter"),
@@ -651,16 +661,137 @@ tabs.forEach(tab => {
     if (activeTab === "rtsp") {
       elements.rtspInputGroup.style.display = "block";
       elements.uploadInputGroup.style.display = "none";
+      if (elements.nvrInputGroup) elements.nvrInputGroup.style.display = "none";
       elements.rtspUrlInput.required = true;
+      elements.videoFileInput.required = false;
+    } else if (activeTab === "nvr") {
+      elements.rtspInputGroup.style.display = "none";
+      elements.uploadInputGroup.style.display = "none";
+      if (elements.nvrInputGroup) elements.nvrInputGroup.style.display = "flex";
+      elements.rtspUrlInput.required = false;
       elements.videoFileInput.required = false;
     } else {
       elements.rtspInputGroup.style.display = "none";
+      if (elements.nvrInputGroup) elements.nvrInputGroup.style.display = "none";
       elements.uploadInputGroup.style.display = "block";
       elements.rtspUrlInput.required = false;
       elements.videoFileInput.required = true;
     }
   });
 });
+
+// NVR Logic
+async function loadNvrs() {
+  try {
+    const nvrs = await request("/api/nvrs");
+    if (elements.nvrTableBody) {
+      elements.nvrTableBody.innerHTML = nvrs.map(nvr => `
+        <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
+          <td style="padding: 8px;">${escapeHtml(nvr.name)}</td>
+          <td style="padding: 8px;">${escapeHtml(nvr.host)}</td>
+          <td style="padding: 8px;">${escapeHtml(nvr.vendor)}</td>
+          <td style="padding: 8px;">${escapeHtml(nvr.status)}</td>
+          <td style="padding: 8px;">
+            <button type="button" class="secondary-button delete-nvr-btn" data-id="${nvr.id}">Xóa</button>
+          </td>
+        </tr>
+      `).join("");
+    }
+    
+    // Update NVR dropdown for camera form
+    if (elements.cameraNvrSelect) {
+      const prevVal = elements.cameraNvrSelect.value;
+      elements.cameraNvrSelect.innerHTML = '<option value="">Chọn NVR...</option>' + nvrs.map(n => `<option value="${n.id}">${escapeHtml(n.name)}</option>`).join("");
+      elements.cameraNvrSelect.value = prevVal;
+    }
+  } catch (err) {
+    console.error("Failed to load NVRs", err);
+  }
+}
+
+if (elements.manageNvrBtn) elements.manageNvrBtn.addEventListener("click", () => {
+  loadNvrs();
+  elements.nvrModal.showModal();
+});
+
+if (elements.addNvrBtn) elements.addNvrBtn.addEventListener("click", () => {
+  elements.nvrForm.reset();
+  elements.nvrFormModal.showModal();
+});
+
+if (elements.nvrForm) elements.nvrForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const formData = new FormData(elements.nvrForm);
+  const data = Object.fromEntries(formData.entries());
+  data.http_port = Number(data.http_port);
+  data.tcp_port = Number(data.tcp_port);
+  data.rtsp_port = Number(data.rtsp_port);
+  
+  try {
+    await request("/api/nvrs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    showToast("Thêm NVR thành công!");
+    elements.nvrFormModal.close();
+    loadNvrs();
+  } catch (err) {
+    alert("Lỗi: " + err.message);
+  }
+});
+
+if (elements.nvrTableBody) elements.nvrTableBody.addEventListener("click", async (e) => {
+  if (e.target.classList.contains("delete-nvr-btn")) {
+    if (!confirm("Bạn có chắc chắn muốn xóa NVR này?")) return;
+    try {
+      await request(`/api/nvrs/${e.target.dataset.id}`, { method: "DELETE" });
+      showToast("Đã xóa NVR");
+      loadNvrs();
+    } catch (err) {
+      alert("Lỗi: " + err.message);
+    }
+  }
+});
+
+if (elements.scanNvrChannelsBtn) elements.scanNvrChannelsBtn.addEventListener("click", async () => {
+  const nvrId = elements.cameraNvrSelect.value;
+  if (!nvrId) return alert("Vui lòng chọn NVR trước");
+  
+  elements.scanNvrChannelsBtn.disabled = true;
+  elements.scanNvrChannelsBtn.textContent = "Đang quét...";
+  try {
+    const res = await request(`/api/nvrs/${nvrId}/discover`, { method: "POST" });
+    elements.cameraChannelSelect.innerHTML = '<option value="">Chọn kênh...</option>' + 
+      res.channels.map(ch => `<option value="${ch.channel}">Kênh ${ch.channel} - ${escapeHtml(ch.name)}</option>`).join("");
+    
+    // Probe channels to show online/offline status
+    try {
+      const channelNums = res.channels.map(ch => ch.channel);
+      const statusMap = await request(`/api/nvrs/${nvrId}/probe-cameras`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channels: channelNums })
+      });
+      Array.from(elements.cameraChannelSelect.options).forEach(opt => {
+        if (!opt.value) return;
+        const status = statusMap[opt.value];
+        if (status) opt.textContent += ` [${status}]`;
+      });
+    } catch (err) {
+      console.warn("Probe failed", err);
+    }
+    
+  } catch (err) {
+    alert("Lỗi quét kênh: " + err.message);
+  } finally {
+    elements.scanNvrChannelsBtn.disabled = false;
+    elements.scanNvrChannelsBtn.textContent = "Quét kênh";
+  }
+});
+
+// Load NVRs initially
+loadNvrs();
 
 elements.cameraForm.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -677,6 +808,15 @@ elements.cameraForm.addEventListener("submit", async (e) => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, location, rtsp_url: rtspUrl }),
+      });
+    } else if (activeTab === "nvr") {
+      const nvrId = formData.get("nvr_id");
+      const channel = Number(formData.get("channel"));
+      if (!nvrId || !channel) throw new Error("Vui lòng chọn NVR và kênh");
+      res = await fetch("/api/cameras", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, location, rtsp_url: "", nvr_id: nvrId, channel }),
       });
     } else {
       const videoFile = formData.get("video_file");

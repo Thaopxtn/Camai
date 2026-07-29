@@ -20,12 +20,14 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from websockets.asyncio.client import connect as websocket_connect
 
 from .config import settings
-from .database import EventDatabase, CameraRecord
+from .database import EventDatabase, CameraRecord, NvrRecord
 from .lpr import LprEngine
 from .plates import normalize_plate
 from .worker import EventProcessor, RecognitionWorker, LATEST_TRACKING_DATA
 from .vehicle import UltralyticsVehicleDetector
-from .schemas import CameraCreate, camera_to_public
+from .schemas import CameraCreate, camera_to_public, NvrCreate, NvrPublic
+from .nvr_discovery import discover_channels, probe_nvr_cameras
+from .playback import nvr_live_source, register_go2rtc_stream
 
 
 logging.basicConfig(
@@ -371,11 +373,31 @@ def get_cameras() -> dict:
 @app.post("/api/cameras")
 async def add_camera(data: CameraCreate) -> dict:
     cam_id = str(uuid.uuid4())
+    rtsp_url = data.rtsp_url
+    stream_key = None
+    
+    if data.nvr_id and data.channel:
+        nvr_dict = database.get_nvr(data.nvr_id)
+        if not nvr_dict:
+            raise HTTPException(status_code=404, detail="NVR not found")
+        nvr = NvrRecord(**nvr_dict)
+        try:
+            rtsp_url = nvr_live_source(nvr, data.channel, subtype=1)
+            stream_key = f"{nvr.id}_{data.channel}"
+            await register_go2rtc_stream(stream_key, rtsp_url)
+            # go2rtc URL for the local stream
+            rtsp_url = f"rtsp://127.0.0.1:8554/{stream_key}"
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to register NVR stream: {exc}")
+
     cam = CameraRecord(
         id=cam_id,
         name=data.name,
         location=data.location,
-        rtsp_url=data.rtsp_url
+        rtsp_url=rtsp_url,
+        nvr_id=data.nvr_id,
+        channel=data.channel,
+        stream_key=stream_key
     )
     database.add_camera(cam)
     worker = await initialize_camera_worker(cam)
@@ -447,6 +469,49 @@ def get_camera_queue(camera_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Camera not found or not active")
     snapshot = workers[camera_id].get_queue_snapshot()
     return {"status": "ok", "items": snapshot}
+
+@app.get("/api/nvrs", response_model=list[NvrPublic])
+def list_nvrs() -> list[NvrPublic]:
+    return [NvrPublic(**n) for n in database.list_nvrs()]
+
+@app.post("/api/nvrs", response_model=NvrPublic)
+def create_nvr(data: NvrCreate) -> NvrPublic:
+    nvr_id = str(uuid.uuid4())
+    nvr = NvrRecord(id=nvr_id, status="offline", **data.model_dump())
+    database.add_nvr(nvr)
+    return NvrPublic(**asdict(nvr))
+
+@app.delete("/api/nvrs/{nvr_id}")
+def delete_nvr(nvr_id: str) -> dict:
+    database.delete_nvr(nvr_id)
+    return {"status": "ok"}
+
+@app.post("/api/nvrs/{nvr_id}/discover")
+async def discover_nvr(nvr_id: str) -> dict:
+    nvr_dict = database.get_nvr(nvr_id)
+    if not nvr_dict:
+        raise HTTPException(status_code=404, detail="NVR not found")
+    nvr = NvrRecord(**nvr_dict)
+    try:
+        channels = await discover_channels(nvr)
+        return {"nvr_id": nvr.id, "vendor": nvr.vendor, "channels": channels}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Discovery failed: {exc}")
+
+@app.post("/api/nvrs/{nvr_id}/probe-cameras")
+async def probe_cameras(nvr_id: str, request: Request) -> dict:
+    nvr_dict = database.get_nvr(nvr_id)
+    if not nvr_dict:
+        raise HTTPException(status_code=404, detail="NVR not found")
+    nvr = NvrRecord(**nvr_dict)
+    try:
+        body = await request.json()
+        channels = body.get("channels", [])
+        status_map = await probe_nvr_cameras(nvr, channels)
+        return status_map
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Probe failed: {exc}")
+
 
 
 @app.get("/api/events")
