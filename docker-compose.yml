@@ -1,0 +1,38 @@
+services:
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    restart: unless-stopped
+    # go2rtc chỉ cần chạy trong mạng nội bộ của compose.
+    # Backend tự đăng ký camera vào go2rtc qua API, không cần file cấu hình.
+    # Mở cổng dưới đây nếu muốn vào giao diện go2rtc để debug:
+    # ports:
+    #   - "1984:1984"   # web UI go2rtc
+    #   - "8554:8554"   # RTSP restream
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu   # bản GPU NVIDIA (RTX 3060) — inference nhanh ~20-30x so với CPU
+    restart: unless-stopped
+    depends_on:
+      - go2rtc
+    ports:
+      - "8000:8000"            # giao diện web + API: http://localhost:8000
+    volumes:
+      - ./data:/data           # database, ảnh sự kiện, hàng đợi — nằm ở backend/data
+    environment:
+      # go2rtc bản gốc phục vụ API ở đường dẫn gốc (không có tiền tố /go2rtc
+      # như giá trị mặc định trong app/config.py), nên phải ghi đè ở đây:
+      GO2RTC_URL: "http://go2rtc:1984"
+    # Ví dụ ghi đè cấu hình khác (xem app/config.py):
+    #   APP_TIMEZONE: Asia/Bangkok
+    #   AI_FPS: "2.0"
+    #   VEHICLE_DETECTION_CONFIDENCE: "0.35"
+    #   VEHICLE_DETECTION_IMAGE_SIZE: "960"
+    deploy:                    # cấp GPU NVIDIA cho container (Dockerfile.gpu)
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

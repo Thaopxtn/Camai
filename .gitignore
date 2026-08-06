@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+data/
+*.sqlite3
+*.sqlite3-*
+.nvr_key
+videos/
+events/
+queue/
+backlog/
+.env
