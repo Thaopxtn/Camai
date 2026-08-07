@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     # Giải mã video bằng GPU (NVDEC). Cần NVIDIA_DRIVER_CAPABILITIES có "video".
     # Tự lùi về giải mã CPU nếu không dùng được.
     ai_hwaccel: bool = True
+    # Bề ngang ảnh dùng để dò chuyển động. Dò ở ảnh nhỏ rẻ hơn nhiều lần mà
+    # vẫn đủ để khoanh vùng (py-spy đo được khâu này chiếm 38% CPU khi chạy
+    # ở độ phân giải đầy đủ). 0 = giữ nguyên cỡ gốc.
+    ai_motion_width: int = Field(default=480, ge=0, le=1920)
     # Co giãn ngay trong ffmpeg thay vì trong Python. 0 = giữ nguyên cỡ gốc.
     ai_capture_width: int = Field(default=1280, ge=0, le=3840)
     # Đọc khung BGR thô thay vì MJPEG: bỏ được cặp mã hoá/giải mã JPEG thừa,
@@ -97,6 +101,10 @@ class Settings(BaseSettings):
     ai_cpu_threads: int = Field(default=2, ge=1, le=8)
     ai_resume_queue: bool = True
     ai_queue_max_items: int = Field(default=128, ge=1, le=10_000)
+    # Số mục được chuyền thẳng trong bộ nhớ (không ghi JPEG ra đĩa). Giữ nhỏ
+    # vì mỗi mục ôm nguyên khung hình; vượt ngưỡng thì quay lại ghi đĩa để
+    # vẫn chịu được khởi động lại.
+    ai_queue_memory_items: int = Field(default=4, ge=0, le=64)
     ai_queue_max_retries: int = Field(default=3, ge=0, le=20)
     ai_file_loop: bool = False
     upload_max_bytes: int = 10 * 1024 * 1024

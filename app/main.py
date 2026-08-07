@@ -25,7 +25,7 @@ from .lpr import LprEngine
 from .plates import normalize_plate
 from .worker import EventProcessor, RecognitionWorker, LATEST_TRACKING_DATA
 from .vehicle import UltralyticsVehicleDetector
-from .inference_server import RemoteVehicleDetector
+from .inference_server import RemoteLprEngine, RemoteVehicleDetector
 from .schemas import (
     CameraCreate,
     CameraUpdate,
@@ -57,12 +57,12 @@ settings.event_dir.mkdir(parents=True, exist_ok=True)
 (settings.data_dir / "videos").mkdir(parents=True, exist_ok=True)
 cv2.setNumThreads(settings.ai_cpu_threads)
 database = EventDatabase(settings.database_path)
-engine = LprEngine(
-    settings.ai_min_detection_confidence,
-    cpu_threads=settings.ai_cpu_threads,
-    device=settings.ai_device,
-)
-processor = EventProcessor(settings, database, engine)
+
+LPR_KWARGS = {
+    "detector_threshold": settings.ai_min_detection_confidence,
+    "cpu_threads": settings.ai_cpu_threads,
+    "device": settings.ai_device,
+}
 
 VEHICLE_DETECTOR_KWARGS = {
     "model_path": settings.vehicle_model_path,
@@ -78,23 +78,38 @@ VEHICLE_DETECTOR_KWARGS = {
 }
 
 
-def build_vehicle_detector():
-    """Ưu tiên chạy nhận diện ở tiến trình riêng; hỏng thì lùi về tiến trình chính."""
-    if not settings.vehicle_detection_enabled:
-        return None
+def build_ai_backends():
+    """Dựng bộ nhận diện xe và bộ đọc biển số.
+
+    Ưu tiên đưa CẢ HAI sang một tiến trình con (chung GPU context); hỏng thì
+    lùi về chạy trong tiến trình chính như trước.
+    """
     if settings.vehicle_separate_process:
         try:
-            detector = RemoteVehicleDetector(dict(VEHICLE_DETECTOR_KWARGS))
-            LOGGER.info("Nhận diện xe chạy ở tiến trình riêng")
-            return detector
+            remote = RemoteVehicleDetector(
+                dict(VEHICLE_DETECTOR_KWARGS),
+                lpr_kwargs=dict(LPR_KWARGS),
+            )
+            LOGGER.info("Nhận diện xe + đọc biển số chạy ở tiến trình riêng")
+            return (
+                remote if settings.vehicle_detection_enabled else None,
+                RemoteLprEngine(remote, LprEngine.__name__),
+            )
         except Exception:
             LOGGER.exception(
                 "Không tách được tiến trình nhận diện; chạy trong tiến trình chính"
             )
-    return UltralyticsVehicleDetector(**VEHICLE_DETECTOR_KWARGS)
+    local_lpr = LprEngine(**LPR_KWARGS)
+    local_detector = (
+        UltralyticsVehicleDetector(**VEHICLE_DETECTOR_KWARGS)
+        if settings.vehicle_detection_enabled
+        else None
+    )
+    return local_detector, local_lpr
 
 
-vehicle_detector = build_vehicle_detector()
+vehicle_detector, engine = build_ai_backends()
+processor = EventProcessor(settings, database, engine)
 workers: dict[str, RecognitionWorker] = {}
 ffmpeg_processes: dict[str, subprocess.Popen] = {}
 STATIC_DIR = Path(__file__).parent / "static"

@@ -1546,12 +1546,19 @@ class RecognitionWorker:
                     }
                 )
 
+    _FRAME_KEYS = ("full_frame", "roi_frame")
+
+    @classmethod
+    def _without_frames(cls, item: dict[str, Any]) -> dict[str, Any]:
+        """Bỏ khung numpy: không đưa được vào JSON và giữ lại thì tốn RAM."""
+        return {k: v for k, v in item.items() if k not in cls._FRAME_KEYS}
+
     def _persist_queue_item(self, item: dict[str, Any]) -> None:
         json_path = Path(item["json_path"])
         temporary_path = json_path.with_suffix(".json.tmp")
         try:
             temporary_path.write_text(
-                json.dumps(item, ensure_ascii=False),
+                json.dumps(self._without_frames(item), ensure_ascii=False),
                 encoding="utf-8",
             )
             temporary_path.replace(json_path)
@@ -1602,7 +1609,9 @@ class RecognitionWorker:
 
         item["status"] = "Cách ly sau lỗi"
         with self._status_lock:
-            self._recent_items.appendleft(item)
+            # Không giữ khung numpy trong danh sách hiển thị: vừa tốn RAM vừa
+            # không đưa được vào JSON của API.
+            self._recent_items.appendleft(self._without_frames(item))
         self._update_status(
             last_error=f"Queue item {item['id']} quarantined: {error}"
         )
@@ -1640,8 +1649,12 @@ class RecognitionWorker:
             full_frame = None
             roi_frame = None
             try:
-                full_frame = cv2.imread(item["full_frame_path"])
-                roi_frame = cv2.imread(item["roi_frame_path"])
+                # Mục chuyền trong bộ nhớ (đường nhanh) đã có sẵn khung.
+                full_frame = item.get("full_frame")
+                roi_frame = item.get("roi_frame")
+                if full_frame is None or roi_frame is None:
+                    full_frame = cv2.imread(item["full_frame_path"])
+                    roi_frame = cv2.imread(item["roi_frame_path"])
                 if full_frame is None or roi_frame is None:
                     raise ValueError("Persisted queue frame is unreadable")
             except Exception as exc:
@@ -1684,11 +1697,13 @@ class RecognitionWorker:
                     item["events_count"] = len(events) if events else 0
                     self._processing_item = None
 
-                self._remove_queue_files(
-                    Path(item["full_frame_path"]),
-                    Path(item["roi_frame_path"]),
-                    Path(item["json_path"]),
-                )
+                # Mục đi đường bộ nhớ không tạo file, khỏi gọi unlink vô ích.
+                if "full_frame" not in item:
+                    self._remove_queue_files(
+                        Path(item["full_frame_path"]),
+                        Path(item["roi_frame_path"]),
+                        Path(item["json_path"]),
+                    )
                 self.ai_fps_counter.tick()
 
                 latency_ms = (t1 - t0) * 1000.0
@@ -2008,24 +2023,52 @@ class RecognitionWorker:
                         roi_frame = frame
                         
                     # 3. Motion Detection & Cropping
-                    fg_mask = motion_detector.apply(roi_frame)
-                    
+                    # Dò chuyển động ở ảnh THU NHỎ: đo bằng py-spy, MOG2 +
+                    # morphology + findContours ở độ phân giải đầy đủ chiếm
+                    # 38% CPU của cả tiến trình. Chỉ cần biết VÙNG có chuyển
+                    # động nên ảnh nhỏ là đủ; khung tìm được nhân ngược lại
+                    # (và vẫn được _expand_motion_box nới thêm).
+                    motion_scale = 1.0
+                    motion_input = roi_frame
+                    motion_width = int(
+                        getattr(self.settings, "ai_motion_width", 0) or 0
+                    )
+                    if 0 < motion_width < roi_frame.shape[1]:
+                        motion_scale = motion_width / roi_frame.shape[1]
+                        motion_input = cv2.resize(
+                            roi_frame,
+                            (
+                                motion_width,
+                                max(1, int(roi_frame.shape[0] * motion_scale)),
+                            ),
+                            interpolation=cv2.INTER_AREA,
+                        )
+
+                    fg_mask = motion_detector.apply(motion_input)
+
                     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
                     fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
                     fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
-                    
+
                     contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                    
+
                     bboxes = []
                     minimum_motion_area = max(
                         64.0,
-                        roi_frame.shape[0]
-                        * roi_frame.shape[1]
+                        motion_input.shape[0]
+                        * motion_input.shape[1]
                         * self.settings.ai_motion_min_area_ratio,
                     )
+                    inverse_scale = 1.0 / motion_scale
                     for c in contours:
                         if cv2.contourArea(c) >= minimum_motion_area:
-                            bboxes.append(cv2.boundingRect(c))
+                            x, y, w, h = cv2.boundingRect(c)
+                            if motion_scale != 1.0:
+                                x = int(x * inverse_scale)
+                                y = int(y * inverse_scale)
+                                w = int(w * inverse_scale)
+                                h = int(h * inverse_scale)
+                            bboxes.append((x, y, w, h))
 
                     force_full_scan = (
                         now - last_full_scan
@@ -2100,11 +2143,31 @@ class RecognitionWorker:
                             "roi_y_offset": int(roi_y + cy1),
                             "thumbnail": thumb_b64
                         }
+                        # Hàng đợi còn ngắn thì chuyền thẳng khung trong bộ nhớ.
+                        # Ghi JPEG ra đĩa rồi đọc lại chiếm 26% CPU (py-spy),
+                        # chỉ đáng làm khi tồn đọng nhiều và cần chịu được
+                        # khởi động lại.
+                        # Ngưỡng nhỏ và TUYỆT ĐỐI: mỗi mục giữ nguyên khung
+                        # đầy (1280x720x3 ~ 2.7MB) nên giữ nhiều sẽ ngốn hàng
+                        # GB. Bình thường hàng đợi gần như rỗng nên vẫn đi
+                        # đường nhanh; tồn đọng mới rơi xuống ghi đĩa.
+                        spill_at = max(
+                            1, getattr(self.settings, "ai_queue_memory_items", 4)
+                        )
                         try:
-                            EventProcessor._write_jpeg(full_path, frame, quality=85)
-                            EventProcessor._write_jpeg(roi_path, crop, quality=90)
-                            self._persist_queue_item(item)
-                            self._queue.put_nowait(item)
+                            if self._queue.qsize() < spill_at:
+                                item["full_frame"] = frame
+                                item["roi_frame"] = crop
+                                self._queue.put_nowait(item)
+                            else:
+                                EventProcessor._write_jpeg(
+                                    full_path, frame, quality=85
+                                )
+                                EventProcessor._write_jpeg(
+                                    roi_path, crop, quality=90
+                                )
+                                self._persist_queue_item(item)
+                                self._queue.put_nowait(item)
                             if force_full_scan:
                                 last_full_scan = now
                         except queue.Full:

@@ -30,8 +30,15 @@ from .vehicle import VehicleDetection
 LOGGER = logging.getLogger(__name__)
 
 # Ô nhớ chia sẻ đủ cho một khung BGR ở kích thước chụp tối đa.
+# LƯU Ý: nằm trên /dev/shm — Docker mặc định chỉ cấp 64MB, phải đặt
+# shm_size trong compose cho đủ (số ô × cỡ ô), nếu không tiến trình sẽ sập
+# ngay khi khung hình bắt đầu chảy.
 _SLOT_SHAPE = (1088, 1920, 3)
 _SLOT_BYTES = int(np.prod(_SLOT_SHAPE))
+
+
+KIND_VEHICLE = "vehicle"
+KIND_PLATE = "plate"
 
 
 def _server_main(
@@ -39,6 +46,7 @@ def _server_main(
     result_queue: Any,
     slot_names: list[str],
     detector_kwargs: dict[str, Any],
+    lpr_kwargs: dict[str, Any] | None = None,
     handler_threads: int = 16,
 ) -> None:
     """Tiến trình con: nhiều luồng cùng nhận yêu cầu để lớp gom lô có việc.
@@ -46,12 +54,19 @@ def _server_main(
     Nếu xử lý tuần tự từng yêu cầu thì lô luôn chỉ có 1 ảnh — rơi đúng vào
     đường chậm (~86ms/ảnh) mà việc gom lô sinh ra để tránh. Ở tiến trình này
     không có luồng camera tranh GIL nên chạy nhiều luồng là an toàn.
+
+    Cả nhận diện xe và đọc biển số đều ở đây để dùng chung một GPU context.
     """
     logging.basicConfig(level=logging.INFO)
     from .vehicle import UltralyticsVehicleDetector
 
     slots = [shared_memory.SharedMemory(name=name) for name in slot_names]
     detector = UltralyticsVehicleDetector(**detector_kwargs)
+    lpr = None
+    if lpr_kwargs is not None:
+        from .lpr import LprEngine
+
+        lpr = LprEngine(**lpr_kwargs)
     stop = threading.Event()
 
     def handle() -> None:
@@ -62,7 +77,7 @@ def _server_main(
                 # Đánh thức các luồng anh em đang chờ trên hàng đợi.
                 request_queue.put(None)
                 return
-            request_id, slot, height, width = message
+            request_id, kind, slot, height, width = message
             try:
                 buffer = np.ndarray(
                     (height, width, 3),
@@ -70,17 +85,27 @@ def _server_main(
                     buffer=slots[slot].buf,
                 )
                 # Sao chép ra khỏi ô nhớ chung trước khi trả ô cho người khác.
-                detections = detector.predict(buffer.copy())
-                result_queue.put(
-                    (
-                        request_id,
-                        [
-                            (d.box, d.class_id, d.category, d.score)
-                            for d in detections
-                        ],
-                        None,
-                    )
-                )
+                frame = buffer.copy()
+                if kind == KIND_PLATE:
+                    if lpr is None:
+                        raise RuntimeError("LPR chưa được bật ở tiến trình con")
+                    payload = [
+                        (
+                            p.plate,
+                            p.display_plate,
+                            p.ocr_confidence,
+                            p.detection_confidence,
+                            p.box,
+                            p.region,
+                        )
+                        for p in lpr.predict(frame)
+                    ]
+                else:
+                    payload = [
+                        (d.box, d.class_id, d.category, d.score)
+                        for d in detector.predict(frame)
+                    ]
+                result_queue.put((request_id, payload, None))
             except Exception as exc:
                 result_queue.put(
                     (request_id, None, f"{type(exc).__name__}: {exc}")
@@ -111,7 +136,8 @@ class RemoteVehicleDetector:
         self,
         detector_kwargs: dict[str, Any],
         *,
-        slots: int = 24,
+        lpr_kwargs: dict[str, Any] | None = None,
+        slots: int = 32,
         start_timeout: float = 180.0,
     ) -> None:
         self._detector_kwargs = detector_kwargs
@@ -140,6 +166,7 @@ class RemoteVehicleDetector:
                 self._result_queue,
                 [block.name for block in self._shm],
                 detector_kwargs,
+                lpr_kwargs,
             ),
             daemon=True,
         )
@@ -181,16 +208,15 @@ class RemoteVehicleDetector:
         # Không cần ước lượng thêm, tránh vòng phản hồi bỏ khung như trước.
         return 0.0
 
-    def predict(self, frame_bgr: np.ndarray) -> list[VehicleDetection]:
+    def _submit(self, frame_bgr: np.ndarray, kind: str) -> list[Any]:
+        """Gửi một khung sang tiến trình con và chờ kết quả."""
         if self._closed or frame_bgr is None:
             return []
         if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
             raise ValueError("Expected a BGR image with shape (height, width, 3)")
         height, width = frame_bgr.shape[:2]
         if height * width * 3 > _SLOT_BYTES:
-            raise ValueError(
-                f"Khung {width}x{height} lớn hơn ô nhớ chia sẻ"
-            )
+            raise ValueError(f"Khung {width}x{height} lớn hơn ô nhớ chia sẻ")
 
         started = time.perf_counter()
         slot = self._free_slots.get()
@@ -210,7 +236,7 @@ class RemoteVehicleDetector:
                 }
                 self._pending[request_id] = entry
 
-            self._request_queue.put((request_id, slot, height, width))
+            self._request_queue.put((request_id, kind, slot, height, width))
             sent_at = time.perf_counter()
             if not entry["done"].wait(timeout=self._start_timeout):
                 with self._pending_lock:
@@ -219,10 +245,9 @@ class RemoteVehicleDetector:
         finally:
             self._free_slots.put(slot)
 
-        elapsed_ms = (time.perf_counter() - sent_at) * 1000.0
         self._thread_stats.value = {
             "wait_ms": (sent_at - started) * 1000.0,
-            "inference_ms": elapsed_ms,
+            "inference_ms": (time.perf_counter() - sent_at) * 1000.0,
         }
 
         if entry["error"]:
@@ -232,11 +257,38 @@ class RemoteVehicleDetector:
         self._ready = True
         if self.provider == "remote:starting":
             self.provider = "remote:cuda"
+        return entry["payload"] or []
+
+    def predict(self, frame_bgr: np.ndarray) -> list[VehicleDetection]:
         return [
             VehicleDetection(
                 box=tuple(box), class_id=class_id, category=category, score=score
             )
-            for box, class_id, category, score in (entry["payload"] or [])
+            for box, class_id, category, score in self._submit(
+                frame_bgr, KIND_VEHICLE
+            )
+        ]
+
+    def predict_plates(self, frame_bgr: np.ndarray) -> list[Any]:
+        from .lpr import PlatePrediction
+
+        return [
+            PlatePrediction(
+                plate=plate,
+                display_plate=display_plate,
+                ocr_confidence=ocr_confidence,
+                detection_confidence=detection_confidence,
+                box=tuple(box),
+                region=region,
+            )
+            for (
+                plate,
+                display_plate,
+                ocr_confidence,
+                detection_confidence,
+                box,
+                region,
+            ) in self._submit(frame_bgr, KIND_PLATE)
         ]
 
     # --- Nội bộ ---
@@ -272,3 +324,38 @@ class RemoteVehicleDetector:
                 block.unlink()
             except Exception:
                 pass
+
+
+class RemoteLprEngine:
+    """Vỏ bọc để EventProcessor gọi OCR biển số ở tiến trình con.
+
+    Dùng CHUNG tiến trình với nhận diện xe: một GPU context, một lần nạp
+    thư viện. Đo được OCR chỉ tốn 82ms nhưng phải chờ 1118ms vì bị các
+    luồng camera bỏ đói GIL — đúng vấn đề đã gặp ở nhận diện xe.
+    """
+
+    def __init__(self, remote: RemoteVehicleDetector, model_version: str) -> None:
+        self._remote = remote
+        self._model_version = model_version
+
+    @property
+    def ready(self) -> bool:
+        return self._remote.ready
+
+    @property
+    def last_error(self) -> str | None:
+        return self._remote.last_error
+
+    @property
+    def provider(self) -> str:
+        return self._remote.provider
+
+    @property
+    def model_version(self) -> str:
+        return self._model_version
+
+    def last_call_stats(self) -> dict[str, float]:
+        return self._remote.last_call_stats()
+
+    def predict(self, frame_bgr: np.ndarray) -> list[Any]:
+        return self._remote.predict_plates(frame_bgr)

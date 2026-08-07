@@ -20,6 +20,10 @@ services:
       - "8000:8000"            # giao diện web + API: http://localhost:8000
     volumes:
       - ./data:/data           # database, ảnh sự kiện, hàng đợi — nằm ở backend/data
+    # Tiến trình nhận diện nhận khung hình qua /dev/shm. Mặc định Docker chỉ
+    # cấp 64MB — cấp phát lười nên tạo được nhưng đầy ngay khi khung bắt đầu
+    # chảy, làm tiến trình sập và khởi động lại liên tục.
+    shm_size: "1gb"
     environment:
       # go2rtc bản gốc phục vụ API ở đường dẫn gốc (không có tiền tố /go2rtc
       # như giá trị mặc định trong app/config.py), nên phải ghi đè ở đây:
