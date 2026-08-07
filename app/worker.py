@@ -36,6 +36,14 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def epoch_to_utc(timestamp: float) -> str:
+    if not timestamp:
+        return utc_now()
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(
+        timespec="milliseconds"
+    )
+
+
 class ActiveTrack:
     """Tracks a single vehicle as it moves through the camera frame.
 
@@ -672,9 +680,37 @@ class FFmpegMjpegCapture:
     _MAX_BUFFER_BYTES = 16 * 1024 * 1024
     is_rate_limited = True
 
-    def __init__(self, stream_url: str, fps: float) -> None:
+    def __init__(
+        self,
+        stream_url: str,
+        fps: float,
+        *,
+        hwaccel: bool = False,
+        codec: str | None = None,
+        target_width: int = 0,
+    ) -> None:
         if fps <= 0:
             raise ValueError("fps must be positive")
+
+        # NVDEC: giải mã trên GPU. Đo được ~35% một lõi CPU (giải mã bằng CPU)
+        # xuống còn ~11% mỗi camera -> đủ chỗ cho vài chục camera trên 8 lõi.
+        accel: list[str] = []
+        video_filters = [f"fps={fps:g}"]
+        if hwaccel:
+            accel = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+            if codec:
+                accel += ["-c:v", codec]
+            scale = (
+                f"scale_cuda={target_width}:-2" if target_width > 0 else None
+            )
+            # Lọc và co giãn ngay trên GPU rồi mới tải về, tránh chuyển cả
+            # 25 khung/giây qua bộ nhớ hệ thống khi chỉ cần vài khung.
+            video_filters = [f"fps={fps:g}"]
+            if scale:
+                video_filters.append(scale)
+            video_filters += ["hwdownload", "format=nv12"]
+        elif target_width > 0:
+            video_filters.append(f"scale={target_width}:-2")
 
         command = [
             "ffmpeg",
@@ -682,9 +718,14 @@ class FFmpegMjpegCapture:
             "-loglevel",
             "error",
             "-nostdin",
+            *accel,
             "-rtsp_transport",
             "tcp",
-            "-timeout",
+            # PHẢI là -stimeout (socket timeout, micro giây) cho RTSP CLIENT.
+            # ffmpeg mới diễn giải -timeout ở demuxer RTSP thành "listen_timeout"
+            # => bật chế độ SERVER/lắng nghe => "Unable to open RTSP for listening"
+            # => không đọc được luồng, worker lặp reconnect và AI không chạy.
+            "-stimeout",
             "5000000",
             "-fflags",
             "nobuffer",
@@ -700,7 +741,7 @@ class FFmpegMjpegCapture:
             stream_url,
             "-an",
             "-vf",
-            f"fps={fps:g}",
+            ",".join(video_filters),
             "-q:v",
             "5",
             "-f",
@@ -718,6 +759,33 @@ class FFmpegMjpegCapture:
         self._buffer = bytearray()
         self._release_lock = threading.Lock()
         self._released = False
+        # Khung đã đọc để kiểm tra NVDEC, trả lại cho lần read() kế tiếp.
+        self._pushed_back: np.ndarray | None = None
+
+    def push_back(self, frame: np.ndarray) -> None:
+        self._pushed_back = frame
+
+    @staticmethod
+    def probe_size(stream_url: str) -> tuple[int, int] | None:
+        """Lấy kích thước khung để đọc được luồng ảnh thô."""
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-rtsp_transport", "tcp",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height",
+                    "-of", "csv=p=0:s=x",
+                    stream_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            width, height = (result.stdout or "").strip().split("x")[:2]
+            return int(width), int(height)
+        except Exception:
+            return None
 
     def isOpened(self) -> bool:
         return (
@@ -727,6 +795,10 @@ class FFmpegMjpegCapture:
         )
 
     def read(self) -> tuple[bool, np.ndarray | None]:
+        if self._pushed_back is not None:
+            frame = self._pushed_back
+            self._pushed_back = None
+            return True, frame
         stdout = self._process.stdout
         if self._released or stdout is None:
             return False, None
@@ -786,6 +858,135 @@ class FFmpegMjpegCapture:
             self._buffer.clear()
 
 
+class FFmpegRawCapture:
+    """Đọc khung BGR thô thẳng từ ffmpeg, không qua JPEG.
+
+    Đường cũ mã hoá MJPEG trong ffmpeg rồi `cv2.imdecode` lại trong Python —
+    vòng thừa tốn CPU ở CẢ hai đầu, mà đầu Python thì bị GIL bó. Đọc thẳng
+    khung thô bỏ được cả hai.
+    """
+
+    is_rate_limited = True
+
+    def __init__(
+        self,
+        stream_url: str,
+        fps: float,
+        width: int,
+        height: int,
+        *,
+        hwaccel: bool = False,
+        codec: str | None = None,
+    ) -> None:
+        if fps <= 0:
+            raise ValueError("fps must be positive")
+        if width <= 0 or height <= 0:
+            raise ValueError("width and height must be positive")
+
+        self.width = int(width)
+        self.height = int(height)
+        self._frame_bytes = self.width * self.height * 3
+
+        accel: list[str] = []
+        filters = [f"fps={fps:g}"]
+        if hwaccel:
+            accel = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+            if codec:
+                accel += ["-c:v", codec]
+            filters.append(f"scale_cuda={self.width}:{self.height}")
+            filters += ["hwdownload", "format=nv12"]
+        else:
+            filters.append(f"scale={self.width}:{self.height}")
+
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            *accel,
+            "-rtsp_transport", "tcp",
+            "-stimeout", "5000000",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
+            "-analyzeduration", "1000000",
+            "-probesize", "1000000",
+            "-threads", "1",
+            "-i", stream_url,
+            "-an",
+            "-vf", ",".join(filters),
+            "-f", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "pipe:1",
+        ]
+        self._process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        self._release_lock = threading.Lock()
+        self._released = False
+        self._pushed_back: np.ndarray | None = None
+
+    def push_back(self, frame: np.ndarray) -> None:
+        self._pushed_back = frame
+
+    def isOpened(self) -> bool:
+        return (
+            not self._released
+            and self._process.poll() is None
+            and self._process.stdout is not None
+        )
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if self._pushed_back is not None:
+            frame = self._pushed_back
+            self._pushed_back = None
+            return True, frame
+        stdout = self._process.stdout
+        if self._released or stdout is None:
+            return False, None
+
+        chunks: list[bytes] = []
+        remaining = self._frame_bytes
+        while remaining > 0 and not self._released:
+            try:
+                chunk = stdout.read(remaining)
+            except (OSError, ValueError):
+                return False, None
+            if not chunk:
+                return False, None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if remaining > 0:
+            return False, None
+
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        frame = np.frombuffer(raw, dtype=np.uint8).reshape(
+            self.height, self.width, 3
+        )
+        # frombuffer trả mảng chỉ-đọc; nhiều hàm cv2 cần mảng ghi được.
+        return True, frame.copy()
+
+    def set(self, _prop: int, _value: float) -> bool:
+        return False
+
+    def release(self) -> None:
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
+            process = self._process
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
+
+
 class RecognitionWorker:
     def __init__(
         self,
@@ -803,11 +1004,32 @@ class RecognitionWorker:
                 settings,
                 "vehicle_track_max_missed_frames",
                 3,
-            )
+            ),
+            init_confidence=getattr(
+                settings, "vehicle_track_init_confidence", 0.35
+            ),
+            min_hits=getattr(settings, "vehicle_track_min_hits", 2),
+            max_display_missed=getattr(
+                settings, "vehicle_track_max_display_missed", 1
+            ),
+            duplicate_iou=getattr(
+                settings, "vehicle_track_duplicate_iou", 0.65
+            ),
         )
         self._last_vehicle_error: str | None = None
+        self._hwaccel_logged = False
+        # Nhớ kết quả dò codec/kích thước để lần kết nối lại không dò lại.
+        self._stream_probe: tuple[str | None, tuple[int, int] | None] | None = None
+        # Xe đã rời khung hình mà không đọc được biển số.
+        self._vehicle_lock = threading.RLock()
+        self._vehicle_previews: dict[int, dict[str, Any]] = {}
+        self._pending_unrecognized: list[dict[str, Any]] = []
+        self._unrecognized = collections.deque(maxlen=24)
         self._stop_event = threading.Event()
-        self._enabled = settings.ai_enabled
+        # AI tắt toàn cục thì tắt hết; ngược lại theo cờ riêng của camera.
+        self._enabled = settings.ai_enabled and bool(
+            getattr(camera, "enabled", 1)
+        )
         self._producer_thread: threading.Thread | None = None
         self._consumer_thread: threading.Thread | None = None
         self._capture_lock = threading.Lock()
@@ -831,6 +1053,8 @@ class RecognitionWorker:
         self.ai_fps_counter = FPSCounter(2.0)
         self.stream_fps_counter = FPSCounter(2.0)
         self.drops_counter = FPSCounter(2.0)
+        # Khung bị bỏ vì hàng đợi GPU quá dài (chỉ báo quá tải).
+        self.vehicle_skips_counter = FPSCounter(5.0)
         self._processing_item = None
         self._status_lock = threading.RLock()
         self._status: dict[str, Any] = {
@@ -878,6 +1102,9 @@ class RecognitionWorker:
             self._consumer_thread.join(timeout=8)
 
         self._vehicle_tracker.reset()
+        with self._vehicle_lock:
+            self._vehicle_previews.clear()
+            self._pending_unrecognized.clear()
         LATEST_TRACKING_DATA.pop(self.camera.id, None)
 
     def set_enabled(self, enabled: bool) -> None:
@@ -892,7 +1119,17 @@ class RecognitionWorker:
             "ai": round(self.ai_fps_counter.get_fps(), 1),
             "cam": round(self.stream_fps_counter.get_fps(), 1),
             "drops": round(self.drops_counter.get_fps(), 1),
+            "vehicle_skips": round(self.vehicle_skips_counter.get_fps(), 1),
         }
+        status["vehicle_queue_depth"] = (
+            self.vehicle_detector.pending_requests()
+            if self.vehicle_detector
+            and hasattr(self.vehicle_detector, "pending_requests")
+            else 0
+        )
+        status["vehicle_batch_size"] = getattr(
+            self.vehicle_detector, "_last_batch_size", 0
+        )
         status["model_ready"] = self.processor.engine.ready
         status["model_error"] = self.processor.engine.last_error
         status["vehicle_detection_enabled"] = self.vehicle_detector is not None
@@ -918,12 +1155,22 @@ class RecognitionWorker:
 
         captured_at = frame_captured_at or time.time()
         frame_height, frame_width = frame_bgr.shape[:2]
+
+        # GPU đang quá tải thì bỏ khung này luôn. Nếu vẫn xếp hàng, khi tới
+        # lượt thì khung đã cũ vài giây -> hộp vẽ ra không khớp video.
+        budget = getattr(self.settings, "vehicle_max_queue_wait_ms", 900.0)
+        estimator = getattr(self.vehicle_detector, "estimated_wait_ms", None)
+        if budget > 0 and callable(estimator) and estimator() > budget:
+            self.vehicle_skips_counter.tick()
+            return
+
         try:
             detections = self.vehicle_detector.predict(frame_bgr)
             objects = self._vehicle_tracker.update(
                 detections,
                 frame_width,
                 frame_height,
+                captured_at=captured_at,
             )
             detector_stats = self.vehicle_detector.last_call_stats()
             self._last_vehicle_error = None
@@ -945,11 +1192,13 @@ class RecognitionWorker:
                 [],
                 frame_width,
                 frame_height,
+                captured_at=captured_at,
             )
             self._update_status(
                 tracked_vehicles=len(objects),
                 vehicle_last_error=error,
             )
+        self._collect_unrecognized_vehicles(frame_bgr, objects, captured_at)
         processed_at = time.time()
         LATEST_TRACKING_DATA[self.camera.id] = {
             "ts": processed_at,
@@ -969,6 +1218,198 @@ class RecognitionWorker:
             ),
             "objects": objects,
         }
+
+    @staticmethod
+    def _encode_vehicle_preview(
+        frame_bgr: np.ndarray,
+        box: list[int],
+    ) -> tuple[str, float]:
+        """Cắt ảnh xe theo khung 16:9 quanh xe, trả về (base64, độ nét)."""
+        frame_h, frame_w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = box
+        box_w = max(1, x2 - x1)
+        box_h = max(1, y2 - y1)
+        center_x = (x1 + x2) // 2
+        center_y = (y1 + y2) // 2
+
+        crop_w = min(frame_w, max(int(box_w * 1.6), 320))
+        crop_h = min(frame_h, max(int(crop_w * 9 / 16), int(box_h * 1.4)))
+        crop_x1 = max(0, min(center_x - crop_w // 2, frame_w - crop_w))
+        crop_y1 = max(0, min(center_y - crop_h // 2, frame_h - crop_h))
+        crop = frame_bgr[crop_y1:crop_y1 + crop_h, crop_x1:crop_x1 + crop_w]
+        if crop.size == 0:
+            return "", 0.0
+
+        vehicle = frame_bgr[max(0, y1):max(y1 + 1, y2), max(0, x1):max(x1 + 1, x2)]
+        sharpness = 0.0
+        if vehicle.size > 0:
+            gray = cv2.cvtColor(vehicle, cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+        preview = crop
+        if crop.shape[1] > 480:
+            scale = 480 / crop.shape[1]
+            preview = cv2.resize(
+                crop,
+                (480, max(1, int(crop.shape[0] * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, encoded = cv2.imencode(
+            ".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 78]
+        )
+        if not ok:
+            return "", sharpness
+        return base64.b64encode(encoded.tobytes()).decode("ascii"), sharpness
+
+    def _collect_unrecognized_vehicles(
+        self,
+        frame_bgr: np.ndarray,
+        objects: list[dict[str, Any]],
+        captured_at: float,
+    ) -> None:
+        """Giữ ảnh đẹp nhất của mỗi xe và chốt những xe rời khung không có biển."""
+        min_hits = getattr(self.settings, "unrecognized_min_track_hits", 4)
+        grace = getattr(self.settings, "unrecognized_grace_seconds", 6.0)
+        min_score = getattr(self.settings, "unrecognized_min_score", 0.35)
+
+        with self._vehicle_lock:
+            # 1. Cập nhật ảnh xem trước: ưu tiên xe to (gần camera) và nét.
+            for obj in objects:
+                if obj.get("predicted"):
+                    continue
+                box = obj["box"]
+                area = max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+                if area <= 0:
+                    continue
+                track_key = int(obj["track_id"][1:])
+                score = float(obj.get("score", 0.0))
+                previous = self._vehicle_previews.get(track_key)
+                # Điểm tin cậy cao nhất cả đời track: cập nhật mỗi khung (rẻ),
+                # độc lập với việc mã hóa lại ảnh.
+                if previous is not None:
+                    previous["best_score"] = max(previous["best_score"], score)
+                    # Chỉ mã hóa lại khi xe to lên rõ rệt, tránh encode mỗi khung.
+                    if area < previous["area"] * 1.15:
+                        continue
+                thumbnail, sharpness = self._encode_vehicle_preview(
+                    frame_bgr, box
+                )
+                if not thumbnail:
+                    continue
+                self._vehicle_previews[track_key] = {
+                    "area": area,
+                    "sharpness": sharpness,
+                    "thumbnail": thumbnail,
+                    "category": obj.get("category", "Xe"),
+                    "score": score,
+                    "best_score": max(
+                        score,
+                        previous["best_score"] if previous else 0.0,
+                    ),
+                    "hits": obj.get("hits", 0),
+                    "captured_at": captured_at,
+                }
+
+            # 2. Xe vừa rời khung: chờ hết grace rồi mới chốt (biển có thể đến trễ).
+            for track in self._vehicle_tracker.take_expired():
+                preview = self._vehicle_previews.pop(track.track_id, None)
+                if track.plate_seen or preview is None:
+                    continue
+                if track.hits < min_hits:
+                    continue
+                # Dùng điểm lúc xe ở gần nhất (ảnh đẹp nhất), không dùng
+                # điểm lúc hết hạn vì nó đã bị chiết khấu qua các khung mất dấu.
+                if float(preview.get("best_score", 0.0)) < min_score:
+                    continue
+                self._pending_unrecognized.append(
+                    {
+                        "track": track,
+                        "deadline": captured_at + grace,
+                        "preview": preview,
+                    }
+                )
+
+            # 3. Chốt các mục đã qua thời gian chờ.
+            still_pending = []
+            for entry in self._pending_unrecognized:
+                if entry["track"].plate_seen:
+                    continue
+                if captured_at < entry["deadline"]:
+                    still_pending.append(entry)
+                    continue
+                track = entry["track"]
+                preview = entry["preview"]
+                self._unrecognized.appendleft(
+                    {
+                        "id": f"veh-{self.camera.id[:8]}-{track.track_id}",
+                        "track_code": f"V{track.track_id:04d}",
+                        "thumbnail": preview["thumbnail"],
+                        "category": preview["category"],
+                        "score": round(
+                            float(preview.get("best_score", 0.0)) * 100.0, 1
+                        ),
+                        "track_hits": track.hits,
+                        "sharpness": round(preview["sharpness"], 1),
+                        "first_seen_at": epoch_to_utc(track.first_seen_at),
+                        "last_seen_at": epoch_to_utc(track.last_seen_at),
+                        "queued_at": epoch_to_utc(track.last_seen_at),
+                    }
+                )
+            self._pending_unrecognized = still_pending
+
+            # 4. Dọn ảnh xem trước của track không còn tồn tại (track trùng bị
+            # loại thẳng nên không đi qua nhánh hết hạn ở bước 2).
+            if len(self._vehicle_previews) > 64:
+                live = {
+                    track.track_id
+                    for track in self._vehicle_tracker.live_tracks()
+                }
+                self._vehicle_previews = {
+                    key: value
+                    for key, value in self._vehicle_previews.items()
+                    if key in live
+                }
+
+    def note_plate_positions(
+        self,
+        predictions: list[PlatePrediction],
+        captured_at: float,
+    ) -> None:
+        """Đánh dấu xe đã đọc được biển số (gọi từ luồng tiêu thụ AI).
+
+        Biển số được nhận diện trễ hơn lúc chụp khung hình, nên phải so khớp
+        với vị trí xe TẠI THỜI ĐIỂM chụp thay vì vị trí hiện tại.
+        """
+        if not predictions:
+            return
+        centers = [
+            (
+                (prediction.box[0] + prediction.box[2]) / 2.0,
+                (prediction.box[1] + prediction.box[3]) / 2.0,
+            )
+            for prediction in predictions
+        ]
+        tolerance = max(
+            1.0, getattr(self.settings, "ai_full_scan_interval_seconds", 2.0)
+        )
+        with self._vehicle_lock:
+            candidates = list(self._vehicle_tracker.live_tracks())
+            candidates.extend(
+                entry["track"] for entry in self._pending_unrecognized
+            )
+            for track in candidates:
+                if track.plate_seen:
+                    continue
+                for center in centers:
+                    if track.contains_point_at(
+                        center, captured_at, time_tolerance=tolerance
+                    ):
+                        track.plate_seen = True
+                        break
+
+    def get_unrecognized_snapshot(self) -> list[dict[str, Any]]:
+        with self._vehicle_lock:
+            return list(self._unrecognized)
 
     def _resume_persisted_queue(self) -> None:
         persisted_paths: list[Path] = []
@@ -1214,17 +1655,29 @@ class RecognitionWorker:
 
             try:
                 t0 = time.perf_counter()
-                events, _ = self.processor.analyze_and_store(
+                events, predictions = self.processor.analyze_and_store(
                     roi_frame,
                     self.camera.id,
                     self.camera.name,
                     self.camera.location,
                     captured_at=item.get("queued_at"),
-                    full_frame_bgr=full_frame, 
+                    full_frame_bgr=full_frame,
                     roi_x_offset=item.get("roi_x_offset", 0),
                     roi_y_offset=item.get("roi_y_offset", 0)
                 )
                 t1 = time.perf_counter()
+
+                # Xe nào có biển trong khung thì không tính là "không đọc được".
+                frame_epoch = item.get("frame_captured_at")
+                if not frame_epoch:
+                    # Mục hàng đợi cũ (khôi phục từ đĩa) chưa có epoch: suy từ ISO.
+                    try:
+                        frame_epoch = datetime.fromisoformat(
+                            item["queued_at"]
+                        ).timestamp()
+                    except (KeyError, TypeError, ValueError):
+                        frame_epoch = 0.0
+                self.note_plate_positions(predictions, frame_epoch)
                 
                 with self._status_lock:
                     item["status"] = f"Hoàn thành ({int((t1-t0)*1000)}ms)"
@@ -1289,6 +1742,133 @@ class RecognitionWorker:
         base_url = self.settings.go2rtc_rtsp_base.rstrip("/")
         return f"{base_url}/{self.camera.id}"
 
+    _CUVID_BY_CODEC = {
+        "hevc": "hevc_cuvid",
+        "h265": "hevc_cuvid",
+        "h264": "h264_cuvid",
+        "avc": "h264_cuvid",
+        "av1": "av1_cuvid",
+    }
+
+    def _probe_stream(self, stream_url: str) -> tuple[str | None, tuple[int, int] | None]:
+        """Dò codec + kích thước, có nhớ lại.
+
+        PHẢI gọi NGOÀI _CAPTURE_LOCK: mỗi ffprobe mất vài giây, nếu nằm trong
+        khoá thì 21 camera phải xếp hàng nhau, mất hàng phút mới lên hết.
+        """
+        if self._stream_probe is not None:
+            return self._stream_probe
+        codec = self._probe_codec(stream_url)
+        size = FFmpegMjpegCapture.probe_size(stream_url)
+        self._stream_probe = (codec, size)
+        return self._stream_probe
+
+    def _open_ffmpeg_capture(self, stream_url: str) -> Any:
+        """Mở luồng theo thứ tự ưu tiên, mỗi bước hỏng thì lùi một nấc:
+        NVDEC + khung thô  ->  NVDEC + JPEG  ->  CPU + JPEG.
+        """
+        want_hw = getattr(self.settings, "ai_hwaccel", True)
+        want_raw = getattr(self.settings, "ai_raw_frames", True)
+        target_width = int(getattr(self.settings, "ai_capture_width", 0) or 0)
+        raw_codec, probed_size = self._probe_stream(stream_url)
+        codec = (
+            self._CUVID_BY_CODEC.get((raw_codec or "").lower())
+            if want_hw
+            else None
+        )
+
+        def verified(capture: Any, label: str) -> Any | None:
+            """ffmpeg khởi động được cả khi NVDEC hỏng — chỉ chết lúc đọc
+            khung đầu. Phải đọc thật một khung mới biết dùng được hay không."""
+            try:
+                ok, frame = capture.read()
+            except Exception:
+                ok, frame = False, None
+            if ok and frame is not None:
+                capture.push_back(frame)
+                if not self._hwaccel_logged:
+                    LOGGER.info("Camera %s: %s", self.camera.id, label)
+                    self._hwaccel_logged = True
+                return capture
+            capture.release()
+            return None
+
+        if want_hw and want_raw and target_width > 0:
+            if probed_size:
+                source_w, source_h = probed_size
+                width = min(target_width, source_w)
+                # Giữ tỉ lệ khung hình, làm tròn về số chẵn cho bộ mã hoá.
+                height = max(2, int(round(width * source_h / source_w / 2)) * 2)
+                try:
+                    capture = verified(
+                        FFmpegRawCapture(
+                            stream_url,
+                            self.settings.ai_fps,
+                            width,
+                            height,
+                            hwaccel=True,
+                            codec=codec,
+                        ),
+                        f"giải mã GPU + khung thô {width}x{height}",
+                    )
+                    if capture is not None:
+                        return capture
+                except Exception:
+                    LOGGER.warning(
+                        "Khung thô không dùng được cho camera %s",
+                        self.camera.id,
+                        exc_info=True,
+                    )
+
+        if want_hw:
+            try:
+                capture = verified(
+                    FFmpegMjpegCapture(
+                        stream_url,
+                        self.settings.ai_fps,
+                        hwaccel=True,
+                        codec=codec,
+                        target_width=target_width,
+                    ),
+                    f"giải mã GPU ({codec or 'cuda'})",
+                )
+                if capture is not None:
+                    return capture
+                LOGGER.warning(
+                    "NVDEC không đọc được khung cho camera %s; dùng CPU",
+                    self.camera.id,
+                )
+            except Exception:
+                LOGGER.warning(
+                    "Không bật được NVDEC cho camera %s; dùng CPU",
+                    self.camera.id,
+                    exc_info=True,
+                )
+
+        return FFmpegMjpegCapture(
+            stream_url, self.settings.ai_fps, target_width=target_width
+        )
+
+    def _probe_codec(self, stream_url: str) -> str | None:
+        """Lấy tên codec để chọn đúng bộ giải mã cuvid."""
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-rtsp_transport", "tcp",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_name",
+                    "-of", "default=nw=1:nk=1",
+                    stream_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            return (result.stdout or "").strip() or None
+        except Exception:
+            return None
+
     def _capture_session(self) -> None:
         # Browser clients never receive this internal go2rtc RTSP URL.
         stream_url = self._capture_url()
@@ -1296,11 +1876,19 @@ class RecognitionWorker:
         LOGGER.info("Opening AI video capture for camera %s", self.camera.id)
 
         try:
-            with _CAPTURE_LOCK:
-                if self.camera.rtsp_url and self.camera.rtsp_url.startswith("file://"):
+            is_file_source = bool(
+                self.camera.rtsp_url
+                and self.camera.rtsp_url.startswith("file://")
+            )
+            if is_file_source:
+                # Khoá chỉ để bảo vệ cv2.VideoCapture (FFmpeg/DNS hay segfault
+                # khi khởi tạo song song). ffmpeg chạy tiến trình riêng nên
+                # KHÔNG cần khoá — giữ khoá ở đây sẽ bắt các camera xếp hàng
+                # nhau, mỗi cái vài giây, làm cả hệ thống lên rất chậm.
+                with _CAPTURE_LOCK:
                     capture = cv2.VideoCapture(stream_url)
-                else:
-                    capture = FFmpegMjpegCapture(stream_url, self.settings.ai_fps)
+            else:
+                capture = self._open_ffmpeg_capture(stream_url)
         except (OSError, ValueError) as exc:
             LOGGER.error(
                 "Failed to start decoder for camera %s: %s",
@@ -1502,6 +2090,9 @@ class RecognitionWorker:
                         item = {
                             "id": item_id,
                             "queued_at": utc_now(),
+                            # Epoch của khung hình gốc: dùng để ghép biển số với
+                            # vị trí xe TẠI LÚC chụp (AI xử lý trễ hơn).
+                            "frame_captured_at": frame_captured_at,
                             "full_frame_path": str(full_path),
                             "roi_frame_path": str(roi_path),
                             "json_path": str(json_path),

@@ -31,3 +31,14 @@ async def register_go2rtc_stream(name: str, source: str) -> None:
             params=[("name", name), ("src", source)],
         )
         response.raise_for_status()
+
+
+async def remove_go2rtc_stream(name: str) -> None:
+    """Xóa stream khỏi go2rtc; nếu không xóa, entry mồ côi sẽ retry kết nối
+    tới NVR mỗi ~10s vĩnh viễn và chiếm slot/băng thông của đầu ghi."""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0)) as client:
+        response = await client.delete(
+            f"{settings.go2rtc_url}/api/streams",
+            params=[("src", name)],
+        )
+        response.raise_for_status()

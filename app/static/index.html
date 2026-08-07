@@ -138,6 +138,22 @@
               <h3 style="font-size: 14px; margin-top: 12px;">Hàng chờ trống</h3>
             </div>
           </aside>
+
+          <aside class="panel ai-panel" style="display: flex; flex-direction: column;">
+            <div class="panel-heading compact">
+              <div><p class="eyebrow">CẦN KIỂM TRA THỦ CÔNG</p><h2>Không đọc được biển</h2></div>
+              <span class="result-count" id="unread-count" style="margin: 0;">0 xe</span>
+            </div>
+
+            <div id="unread-container" style="flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 12px 0;">
+              <!-- Thumbnails injected here via app.js -->
+            </div>
+
+            <div class="empty-state" id="unread-empty-state" style="flex-grow: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 20px 0;">
+              <svg viewBox="0 0 64 64" aria-hidden="true" style="width: 48px; height: 48px;"><path d="M32 10a22 22 0 1 0 0 44 22 22 0 0 0 0-44Zm0 40a18 18 0 1 1 0-36 18 18 0 0 1 0 36Z" opacity="0.3"/><path d="M24 24l16 16M40 24L24 40" stroke="currentColor" stroke-width="4" stroke-linecap="round" fill="none"/></svg>
+              <h3 style="font-size: 14px; margin-top: 12px;">Đã đọc được hết biển số</h3>
+            </div>
+          </aside>
         </section>
 
         <section class="events-section" id="events">
@@ -249,33 +265,30 @@
       </form>
     </dialog>
 
-    <dialog id="nvr-modal" class="modal" style="width: 700px; max-width: 90vw;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-        <h3 style="margin: 0;">Quản lý NVR</h3>
+    <dialog id="nvr-modal" class="modal" style="width: 940px; max-width: 94vw;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+        <h3 style="margin: 0;">Quản lý NVR &amp; Camera</h3>
         <button type="button" class="close-btn" onclick="document.getElementById('nvr-modal').close()">✕</button>
       </div>
-      <div style="display: flex; justify-content: flex-end; margin-bottom: 12px;">
+      <p style="margin: 0 0 14px; color: var(--muted); font-size: 12px;">
+        Bấm vào một đầu ghi để xem camera của nó. Dùng <strong>Dò kênh</strong> để thêm nhiều camera cùng lúc.
+      </p>
+
+      <div id="nvr-stats" class="nvr-stats"></div>
+
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px;">
+        <button type="button" class="secondary-button" id="refresh-nvr-btn">Làm mới</button>
         <button type="button" class="primary-button" id="add-nvr-btn">Thêm NVR</button>
       </div>
-      <table style="width: 100%; text-align: left; border-collapse: collapse; margin-bottom: 12px;">
-        <thead>
-          <tr style="border-bottom: 1px solid rgba(255,255,255,0.1);">
-            <th style="padding: 8px;">Tên</th>
-            <th style="padding: 8px;">Host</th>
-            <th style="padding: 8px;">Hãng</th>
-            <th style="padding: 8px;">Trạng thái</th>
-            <th style="padding: 8px;">Hành động</th>
-          </tr>
-        </thead>
-        <tbody id="nvr-table-body">
-        </tbody>
-      </table>
+
+      <div id="nvr-list" class="nvr-list" style="max-height: 58vh; overflow-y: auto;"></div>
     </dialog>
 
     <dialog id="nvr-form-modal" class="modal">
       <form method="dialog" id="nvr-form">
-        <h3>Thêm NVR Mới</h3>
-        <label>Tên NVR: <input type="text" name="name" required></label>
+        <h3 id="nvr-form-title">Thêm NVR Mới</h3>
+        <input type="hidden" name="id" id="nvr-form-id">
+        <label>Tên NVR: <input type="text" name="name" required placeholder="VD: Đầu ghi cổng chính"></label>
         <label>Hãng (vendor):
           <select name="vendor" required>
             <option value="dahua">Dahua</option>
@@ -284,7 +297,7 @@
             <option value="vantech">Vantech</option>
           </select>
         </label>
-        <label>Địa chỉ IP (Host): <input type="text" name="host" required></label>
+        <label>Địa chỉ IP / Tên miền (Host): <input type="text" name="host" required placeholder="VD: 192.168.1.10 hoặc abc.smartddns.tv"></label>
         <div style="display: flex; gap: 8px;">
           <label style="flex: 1;">HTTP Port: <input type="number" name="http_port" value="80" required></label>
           <label style="flex: 1;">TCP Port: <input type="number" name="tcp_port" value="37777" required></label>
@@ -292,13 +305,56 @@
         </div>
         <div style="display: flex; gap: 8px;">
           <label style="flex: 1;">Tài khoản: <input type="text" name="username" required></label>
-          <label style="flex: 1;">Mật khẩu: <input type="password" name="password" required></label>
+          <label style="flex: 1;">
+            <span id="nvr-password-label">Mật khẩu:</span>
+            <input type="password" name="password" id="nvr-form-password" required>
+          </label>
         </div>
         <div class="modal-actions" style="margin-top: 16px;">
           <button type="button" class="secondary-button" onclick="document.getElementById('nvr-form-modal').close()">Hủy</button>
-          <button type="submit" class="primary-button">Lưu NVR</button>
+          <button type="submit" class="primary-button" id="nvr-form-submit">Lưu NVR</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="discovery-modal" class="modal" style="width: 820px; max-width: 94vw;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+        <h3 style="margin: 0;" id="discovery-title">Chọn kênh để thêm</h3>
+        <button type="button" class="close-btn" onclick="document.getElementById('discovery-modal').close()">✕</button>
+      </div>
+      <p style="margin: 0 0 12px; color: var(--muted); font-size: 12px;">
+        Kênh <span class="chan-status online">Có tín hiệu</span> là kênh đang có hình. Kênh đã thêm rồi sẽ không hiện ở đây.
+      </p>
+
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px;">
+        <label style="display: flex; align-items: center; gap: 6px; margin: 0;">
+          <input type="checkbox" id="discovery-select-all" style="width: auto;">
+          <span style="font-size: 12px;">Chọn tất cả</span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; margin: 0;">
+          <input type="checkbox" id="discovery-only-online" checked style="width: auto;">
+          <span style="font-size: 12px;">Chỉ kênh có tín hiệu</span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; margin: 0 0 0 auto;">
+          <span style="font-size: 12px;">Luồng:</span>
+          <select id="discovery-quality" style="width: auto; padding: 4px 8px;">
+            <option value="high">Luồng chính (nét, cho AI)</option>
+            <option value="sub">Luồng phụ (nhẹ băng thông)</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="discovery-probing" style="display: none; margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; background: rgba(59,130,246,.12); border: 1px solid rgba(59,130,246,.3); font-size: 12px; color: #93c5fd;">
+        Đang dò tín hiệu từng kênh qua RTSP… trạng thái sẽ tự cập nhật.
+      </div>
+
+      <div id="discovery-list" style="max-height: 46vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px;"></div>
+
+      <div class="modal-actions" style="margin-top: 14px; align-items: center;">
+        <span id="discovery-count" style="margin-right: auto; font-size: 12px; color: var(--muted);">0 đang chọn</span>
+        <button type="button" class="secondary-button" onclick="document.getElementById('discovery-modal').close()">Hủy</button>
+        <button type="button" class="primary-button" id="discovery-import-btn" disabled>Thêm camera</button>
+      </div>
     </dialog>
 
 

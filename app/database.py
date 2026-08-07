@@ -4,6 +4,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -31,6 +32,8 @@ class CameraRecord:
     nvr_id: str | None = None
     channel: int | None = None
     stream_key: str | None = None
+    # Bật/tắt AI cho riêng camera này; lưu vào DB nên giữ được sau khi khởi động lại.
+    enabled: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +48,7 @@ class NvrRecord:
     username: str
     password: str
     status: str = "offline"
+    last_seen_at: str | None = None
 
 
 
@@ -100,7 +104,8 @@ class EventDatabase:
                     rtsp_url TEXT NOT NULL,
                     nvr_id TEXT,
                     channel INTEGER,
-                    stream_key TEXT
+                    stream_key TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1
                 );
                 
                 CREATE TABLE IF NOT EXISTS nvrs (
@@ -127,9 +132,19 @@ class EventDatabase:
                 """
             )
             # Safe migrations for existing cameras table
-            for col in ["nvr_id TEXT", "channel INTEGER", "stream_key TEXT"]:
+            for col in [
+                "nvr_id TEXT",
+                "channel INTEGER",
+                "stream_key TEXT",
+                "enabled INTEGER NOT NULL DEFAULT 1",
+            ]:
                 try:
                     connection.execute(f"ALTER TABLE cameras ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass
+            for col in ["last_seen_at TEXT"]:
+                try:
+                    connection.execute(f"ALTER TABLE nvrs ADD COLUMN {col}")
                 except sqlite3.OperationalError:
                     pass
 
@@ -276,8 +291,8 @@ class EventDatabase:
         with self._lock, self._connection() as connection:
             connection.execute(
                 """
-                INSERT INTO cameras (id, name, location, rtsp_url, nvr_id, channel, stream_key)
-                VALUES (:id, :name, :location, :rtsp_url, :nvr_id, :channel, :stream_key)
+                INSERT INTO cameras (id, name, location, rtsp_url, nvr_id, channel, stream_key, enabled)
+                VALUES (:id, :name, :location, :rtsp_url, :nvr_id, :channel, :stream_key, :enabled)
                 """,
                 values
             )
@@ -301,8 +316,8 @@ class EventDatabase:
         with self._lock, self._connection() as connection:
             connection.execute(
                 """
-                INSERT INTO nvrs (id, name, vendor, host, http_port, tcp_port, rtsp_port, username, password, status)
-                VALUES (:id, :name, :vendor, :host, :http_port, :tcp_port, :rtsp_port, :username, :password, :status)
+                INSERT INTO nvrs (id, name, vendor, host, http_port, tcp_port, rtsp_port, username, password, status, last_seen_at)
+                VALUES (:id, :name, :vendor, :host, :http_port, :tcp_port, :rtsp_port, :username, :password, :status, :last_seen_at)
                 """,
                 values
             )
@@ -323,6 +338,51 @@ class EventDatabase:
 
     def update_nvr_status(self, nvr_id: str, status: str) -> None:
         with self._lock, self._connection() as connection:
-            connection.execute("UPDATE nvrs SET status = ? WHERE id = ?", (status, nvr_id))
+            connection.execute(
+                "UPDATE nvrs SET status = ?, last_seen_at = ? WHERE id = ?",
+                (
+                    status,
+                    datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    if status == "online"
+                    else None,
+                    nvr_id,
+                ),
+            )
+
+    def update_nvr(self, nvr_id: str, changes: dict[str, Any]) -> None:
+        """Cập nhật một phần bản ghi NVR; bỏ qua khóa không hợp lệ."""
+        allowed = {
+            "name", "vendor", "host", "http_port", "tcp_port",
+            "rtsp_port", "username", "password",
+        }
+        fields = {k: v for k, v in changes.items() if k in allowed}
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = :{name}" for name in fields)
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                f"UPDATE nvrs SET {assignments} WHERE id = :id",
+                {**fields, "id": nvr_id},
+            )
+
+    def update_camera(self, camera_id: str, changes: dict[str, Any]) -> None:
+        allowed = {"name", "location", "rtsp_url", "channel", "stream_key", "enabled"}
+        fields = {k: v for k, v in changes.items() if k in allowed}
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = :{name}" for name in fields)
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                f"UPDATE cameras SET {assignments} WHERE id = :id",
+                {**fields, "id": camera_id},
+            )
+
+    def count_cameras_by_nvr(self) -> dict[str, int]:
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT nvr_id, COUNT(*) AS total FROM cameras "
+                "WHERE nvr_id IS NOT NULL GROUP BY nvr_id"
+            ).fetchall()
+            return {row["nvr_id"]: int(row["total"]) for row in rows}
 
 

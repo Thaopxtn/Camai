@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import logging
 import threading
 import time
@@ -64,6 +65,30 @@ class VehicleDetector:
         self._next_ticket = 0
         self._serving_ticket = 0
         self._thread_stats = threading.local()
+        # Thời gian suy luận gần nhất, dùng để ước lượng độ trễ hàng đợi.
+        self._last_inference_ms = 0.0
+
+    def pending_requests(self) -> int:
+        """Số yêu cầu đang xếp hàng chờ GPU."""
+        with self._predict_condition:
+            return max(0, self._next_ticket - self._serving_ticket)
+
+    # Chặn trên khi ước lượng: lúc CPU đói, một lần suy luận có thể mất vài
+    # giây; lấy nguyên số đó nhân lên sẽ khiến MỌI khung đều bị bỏ, tracking
+    # chết hẳn thay vì chỉ thưa đi.
+    _WAIT_ESTIMATE_CAP_MS = 400.0
+
+    def estimated_wait_ms(self) -> float:
+        """Ước lượng thời gian phải chờ nếu gửi yêu cầu ngay bây giờ.
+
+        Hàng đợi là FIFO không giới hạn: nhiều camera cùng đẩy yêu cầu sẽ
+        làm khung hình bị xử lý trễ vài giây, khiến hộp nhận diện lệch hẳn
+        so với video đang xem.
+        """
+        per_call = min(
+            max(1.0, self._last_inference_ms), self._WAIT_ESTIMATE_CAP_MS
+        )
+        return self.pending_requests() * per_call
 
     @property
     def ready(self) -> bool:
@@ -330,11 +355,17 @@ class VehicleDetector:
             )[0]
         finally:
             inference_finished = time.perf_counter()
+            elapsed_ms = (inference_finished - inference_started) * 1000.0
             self._thread_stats.value = {
                 "wait_ms": (inference_started - request_started) * 1000.0,
-                "inference_ms": (inference_finished - inference_started)
-                * 1000.0,
+                "inference_ms": elapsed_ms,
             }
+            # Trung bình trượt: dùng để ước lượng độ trễ hàng đợi.
+            self._last_inference_ms = (
+                elapsed_ms
+                if self._last_inference_ms == 0.0
+                else self._last_inference_ms * 0.7 + elapsed_ms * 0.3
+            )
             with self._predict_condition:
                 self._serving_ticket += 1
                 self._predict_condition.notify_all()
@@ -363,6 +394,8 @@ class UltralyticsVehicleDetector(VehicleDetector):
         image_size: int = 960,
         max_detections: int = 300,
         half_precision: bool = True,
+        max_batch_size: int = 8,
+        batch_wait_ms: float = 25.0,
     ) -> None:
         super().__init__(
             model_path,
@@ -382,6 +415,14 @@ class UltralyticsVehicleDetector(VehicleDetector):
         self._model_lock = threading.Lock()
         self._resolved_device: int | str = "cpu"
         self._ultralytics_version = "not-loaded"
+        # Gom lô: nhiều camera gửi ảnh trong cùng cửa sổ thời gian sẽ được
+        # suy luận bằng MỘT lệnh gọi model (nhanh hơn ~6 lần mỗi ảnh).
+        self.max_batch_size = max(1, max_batch_size)
+        self.batch_wait_seconds = max(0.0, batch_wait_ms) / 1000.0
+        self._batch_condition = threading.Condition()
+        self._batch_queue: list[dict[str, Any]] = []
+        self._batch_thread: threading.Thread | None = None
+        self._last_batch_size = 0
 
     @property
     def ready(self) -> bool:
@@ -512,6 +553,103 @@ class UltralyticsVehicleDetector(VehicleDetector):
             verbose=False,
         )
 
+    def estimated_wait_ms(self) -> float:
+        """Ước lượng độ trễ khi có gom lô.
+
+        KHÔNG dùng công thức của lớp cha (pending × thời-gian-mỗi-ảnh): ở chế
+        độ gom lô nó tạo vòng lặp phản hồi — bỏ khung làm hàng đợi ngắn, lô
+        không đầy nên mỗi ảnh chậm hơn, lại càng bỏ nhiều. Ở đây tính theo
+        SỐ LÔ phải chờ, và chỉ báo quá tải khi hàng đợi sâu hơn nhiều lô.
+        """
+        pending = self.pending_requests()
+        if pending <= self.max_batch_size:
+            return 0.0
+        batches_ahead = pending / self.max_batch_size
+        per_batch_ms = min(
+            self._last_inference_ms * self.max_batch_size,
+            self._WAIT_ESTIMATE_CAP_MS * 2,
+        )
+        return batches_ahead * per_batch_ms
+
+    def _run_batch(self, frames: list[np.ndarray]) -> list[Any]:
+        """Chạy một lô ảnh trong MỘT lệnh gọi model."""
+        model = self._get_model()
+        try:
+            results = self._predict_ultralytics(model, frames)
+        except Exception:
+            if self.device != "auto" or self._resolved_device == "cpu":
+                raise
+            LOGGER.warning(
+                "Ultralytics CUDA inference failed; falling back to CPU",
+                exc_info=True,
+            )
+            self._resolved_device = "cpu"
+            self.provider = "ultralytics:cpu-fallback"
+            results = self._predict_ultralytics(model, frames)
+        return results
+
+    def _batch_worker(self) -> None:
+        """Gom các yêu cầu đang chờ thành lô rồi suy luận một lần.
+
+        Gọi từng ảnh một tốn ~86ms/ảnh (12 ảnh/giây) vì chi phí Python và
+        khởi động kernel lấn át thời gian tính. Gộp 4-16 ảnh còn ~13-17ms/ảnh
+        (~70 ảnh/giây) — đủ cho vài chục camera.
+        """
+        while True:
+            with self._batch_condition:
+                while not self._batch_queue:
+                    self._batch_condition.wait()
+                # Chờ tới HẾT hạn để gom đủ lô. Condition.wait(timeout) tỉnh
+                # dậy ngay khi có notify, nên phải lặp — nếu không, mỗi lô chỉ
+                # gom được 1-2 ảnh và rơi về đường chậm (86ms/ảnh).
+                deadline = time.monotonic() + self.batch_wait_seconds
+                while len(self._batch_queue) < self.max_batch_size:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._batch_condition.wait(remaining)
+                batch = self._batch_queue[: self.max_batch_size]
+                del self._batch_queue[: len(batch)]
+
+            started = time.perf_counter()
+            try:
+                results = self._run_batch([item["frame"] for item in batch])
+                self.last_error = None
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                results = None
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            per_image_ms = elapsed_ms / max(1, len(batch))
+            self._last_inference_ms = (
+                per_image_ms
+                if self._last_inference_ms == 0.0
+                else self._last_inference_ms * 0.7 + per_image_ms * 0.3
+            )
+            self._last_batch_size = len(batch)
+
+            for index, item in enumerate(batch):
+                item["inference_ms"] = per_image_ms
+                if results is None:
+                    item["error"] = self.last_error
+                else:
+                    item["result"] = (
+                        results[index] if index < len(results) else None
+                    )
+                item["done"].set()
+
+    def _ensure_batch_worker(self) -> None:
+        if self._batch_thread is not None and self._batch_thread.is_alive():
+            return
+        with self._session_lock:
+            if self._batch_thread is not None and self._batch_thread.is_alive():
+                return
+            self._batch_thread = threading.Thread(
+                target=self._batch_worker,
+                name="vehicle-batch",
+                daemon=True,
+            )
+            self._batch_thread.start()
+
     def predict(self, frame_bgr: np.ndarray) -> list[VehicleDetection]:
         if frame_bgr is None:
             return []
@@ -520,48 +658,35 @@ class UltralyticsVehicleDetector(VehicleDetector):
         if frame_bgr.shape[0] == 0 or frame_bgr.shape[1] == 0:
             return []
 
-        contiguous_frame = np.ascontiguousarray(frame_bgr)
-        model = self._get_model()
+        self._ensure_batch_worker()
+        item: dict[str, Any] = {
+            "frame": np.ascontiguousarray(frame_bgr),
+            "done": threading.Event(),
+            "result": None,
+            "error": None,
+            "inference_ms": 0.0,
+        }
         request_started = time.perf_counter()
-        with self._predict_condition:
-            ticket = self._next_ticket
+        with self._batch_condition:
+            self._batch_queue.append(item)
             self._next_ticket += 1
-            self._predict_condition.wait_for(
-                lambda: ticket == self._serving_ticket
-            )
-        inference_started = time.perf_counter()
-        try:
-            try:
-                results = self._predict_ultralytics(model, contiguous_frame)
-            except Exception:
-                if self.device != "auto" or self._resolved_device == "cpu":
-                    raise
-                LOGGER.warning(
-                    "Ultralytics CUDA inference failed; falling back to CPU",
-                    exc_info=True,
-                )
-                self._resolved_device = "cpu"
-                self.provider = "ultralytics:cpu-fallback"
-                results = self._predict_ultralytics(model, contiguous_frame)
-            self.last_error = None
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            inference_finished = time.perf_counter()
-            self._thread_stats.value = {
-                "wait_ms": (inference_started - request_started) * 1000.0,
-                "inference_ms": (inference_finished - inference_started)
-                * 1000.0,
-            }
-            with self._predict_condition:
-                self._serving_ticket += 1
-                self._predict_condition.notify_all()
+            self._batch_condition.notify()
 
-        if not results:
+        item["done"].wait()
+        with self._batch_condition:
+            self._serving_ticket += 1
+        waited_ms = (time.perf_counter() - request_started) * 1000.0
+        self._thread_stats.value = {
+            "wait_ms": max(0.0, waited_ms - item["inference_ms"]),
+            "inference_ms": item["inference_ms"],
+        }
+
+        if item["error"]:
+            raise RuntimeError(item["error"])
+        if item["result"] is None:
             return []
         return self._to_ultralytics_detections(
-            results[0],
+            item["result"],
             frame_bgr.shape[1],
             frame_bgr.shape[0],
         )
@@ -576,6 +701,14 @@ class _VehicleTrack:
     hits: int = 1
     missed: int = 0
     category_scores: dict[str, float] = field(default_factory=dict)
+    # Đặt True khi có biển số được nhận diện bên trong khung xe này.
+    plate_seen: bool = False
+    # Lịch sử (thời điểm, khung) để ghép biển số đến trễ với vị trí xe lúc đó.
+    box_history: collections.deque = field(
+        default_factory=lambda: collections.deque(maxlen=48)
+    )
+    first_seen_at: float = 0.0
+    last_seen_at: float = 0.0
 
     @property
     def category(self) -> str:
@@ -583,6 +716,33 @@ class _VehicleTrack:
             self.category_scores,
             key=self.category_scores.get,
             default="Xe",
+        )
+
+    def contains_point_at(
+        self,
+        point: tuple[float, float],
+        timestamp: float,
+        *,
+        time_tolerance: float,
+        margin_ratio: float = 0.25,
+    ) -> bool:
+        """Khung xe (tại thời điểm gần `timestamp` nhất) có chứa điểm này không."""
+        best: np.ndarray | None = None
+        best_delta = time_tolerance
+        for seen_at, box in self.box_history:
+            delta = abs(seen_at - timestamp)
+            if delta <= best_delta:
+                best_delta = delta
+                best = box
+        if best is None:
+            return False
+        width = max(1.0, float(best[2] - best[0]))
+        height = max(1.0, float(best[3] - best[1]))
+        pad_x = width * margin_ratio
+        pad_y = height * margin_ratio
+        return (
+            best[0] - pad_x <= point[0] <= best[2] + pad_x
+            and best[1] - pad_y <= point[1] <= best[3] + pad_y
         )
 
 
@@ -594,13 +754,23 @@ class VehicleTracker:
         *,
         max_missed_frames: int = 3,
         max_center_distance_ratio: float = 0.15,
+        init_confidence: float = 0.35,
+        min_hits: int = 2,
+        max_display_missed: int = 1,
+        duplicate_iou: float = 0.65,
     ) -> None:
         if max_missed_frames < 0:
             raise ValueError("max_missed_frames must be non-negative")
         self.max_missed_frames = max_missed_frames
         self.max_center_distance_ratio = max_center_distance_ratio
+        self.init_confidence = init_confidence
+        self.min_hits = min_hits
+        self.max_display_missed = max_display_missed
+        self.duplicate_iou = duplicate_iou
         self._tracks: list[_VehicleTrack] = []
         self._next_track_id = 1
+        # Track vừa rời khung hình ở lần update gần nhất, chờ caller thu nhận.
+        self._expired: list[_VehicleTrack] = []
 
     @staticmethod
     def _center(box: np.ndarray) -> np.ndarray:
@@ -654,7 +824,10 @@ class VehicleTracker:
         detections: list[VehicleDetection],
         frame_width: int,
         frame_height: int,
+        *,
+        captured_at: float | None = None,
     ) -> list[dict[str, Any]]:
+        now = captured_at if captured_at is not None else time.time()
         detection_boxes = [
             np.array(detection.box, dtype=np.float32)
             for detection in detections
@@ -750,17 +923,41 @@ class VehicleTracker:
             track.score *= 0.95
 
         for detection_index, detection in enumerate(detections):
-            if detection_index not in matched_detections:
-                self._tracks.append(self._new_track(detection))
+            if detection_index in matched_detections:
+                continue
+            # Detection yếu KHÔNG được mở track mới: đó là nguồn gốc hộp ảo.
+            # Nó vẫn có cơ hội nối tiếp track cũ ở vòng ghép phía trên.
+            if detection.score < self.init_confidence:
+                continue
+            track = self._new_track(detection)
+            track.first_seen_at = now
+            self._tracks.append(track)
 
-        self._tracks = [
-            track
-            for track in self._tracks
-            if track.missed <= self.max_missed_frames
-        ]
+        self._drop_duplicate_tracks()
+
+        retained: list[_VehicleTrack] = []
+        for track in self._tracks:
+            if track.missed <= self.max_missed_frames:
+                retained.append(track)
+            else:
+                self._expired.append(track)
+        self._tracks = retained
+
+        for track in self._tracks:
+            if track.missed == 0:
+                # Chỉ ghi khung thực sự khớp detection, bỏ khung suy đoán.
+                track.box_history.append((now, track.box.copy()))
+                track.last_seen_at = now
+                if track.first_seen_at == 0.0:
+                    track.first_seen_at = now
 
         snapshots = []
         for track in sorted(self._tracks, key=lambda item: item.track_id):
+            # Chỉ hiện hộp đã được xác nhận qua nhiều khung và còn bám thực tế.
+            if track.hits < self.min_hits:
+                continue
+            if track.missed > self.max_display_missed:
+                continue
             box = self._clip_box(
                 track.box,
                 frame_width,
@@ -783,6 +980,46 @@ class VehicleTracker:
             )
         return snapshots
 
+    def _drop_duplicate_tracks(self) -> None:
+        """Gộp các track chồng lên cùng một xe, giữ track đáng tin nhất.
+
+        Khi ghép thất bại (xe bị che, detection lệch), tracker mở thêm track
+        mới trên chính chiếc xe đang có track -> màn hình hiện 2-3 hộp chồng
+        nhau. Giữ track nhiều khung nhất, rồi tới điểm cao nhất.
+        """
+        if len(self._tracks) < 2:
+            return
+        ranked = sorted(
+            self._tracks,
+            key=lambda track: (track.hits, track.score),
+            reverse=True,
+        )
+        kept: list[_VehicleTrack] = []
+        for track in ranked:
+            if any(
+                self._iou(track.box, other.box) >= self.duplicate_iou
+                for other in kept
+            ):
+                # Track thua bị loại hẳn, không đưa vào danh sách hết hạn:
+                # nó chỉ là bản sao của một xe vẫn đang được theo dõi.
+                continue
+            kept.append(track)
+        if len(kept) != len(self._tracks):
+            kept_ids = {track.track_id for track in kept}
+            self._tracks = [
+                track for track in self._tracks if track.track_id in kept_ids
+            ]
+
+    def take_expired(self) -> list[_VehicleTrack]:
+        """Lấy và xóa danh sách track đã rời khung hình kể từ lần gọi trước."""
+        expired = self._expired
+        self._expired = []
+        return expired
+
+    def live_tracks(self) -> list[_VehicleTrack]:
+        return list(self._tracks)
+
     def reset(self) -> None:
         self._tracks.clear()
+        self._expired.clear()
 

@@ -22,6 +22,14 @@ class Settings(BaseSettings):
     ai_device: Literal["auto", "cpu", "cuda"] = "auto"
     ai_fps: float = Field(default=2.0, ge=0.1, le=30.0)
     ai_max_frame_width: int = Field(default=1920, ge=640, le=3840)
+    # Giải mã video bằng GPU (NVDEC). Cần NVIDIA_DRIVER_CAPABILITIES có "video".
+    # Tự lùi về giải mã CPU nếu không dùng được.
+    ai_hwaccel: bool = True
+    # Co giãn ngay trong ffmpeg thay vì trong Python. 0 = giữ nguyên cỡ gốc.
+    ai_capture_width: int = Field(default=1280, ge=0, le=3840)
+    # Đọc khung BGR thô thay vì MJPEG: bỏ được cặp mã hoá/giải mã JPEG thừa,
+    # trong đó khâu giải mã nằm trong tiến trình Python (bị GIL bó).
+    ai_raw_frames: bool = True
     ai_roi_y_min_ratio: float = Field(default=0.3, ge=0.0, le=0.9)
     ai_full_scan_interval_seconds: float = Field(default=2.0, ge=0.5, le=60.0)
     ai_motion_min_area_ratio: float = Field(default=0.001, ge=0.0, le=0.1)
@@ -38,17 +46,50 @@ class Settings(BaseSettings):
         default=0.05, ge=0.01, le=1.0
     )
     vehicle_nms_iou: float = Field(default=0.50, ge=0.1, le=0.9)
+    # 640 là cỡ chuẩn của YOLO. Ở 1280, khâu tiền/hậu xử lý (resize + NMS)
+    # chạy trên CPU nặng gấp ~4 lần; với nhiều camera thì CPU thành nút thắt
+    # chứ không phải GPU (đo được: GPU chỉ 39% mà mỗi lần suy luận mất 7s).
     vehicle_detection_image_size: int = Field(
-        default=1280, ge=320, le=2560
+        default=640, ge=320, le=2560
     )
+    # 500 hộp/khung là quá thừa cho cảnh giao thông và làm NMS rất tốn CPU.
     vehicle_max_detections: int = Field(
-        default=500, ge=1, le=3000
+        default=100, ge=1, le=3000
     )
     vehicle_half_precision: bool = True
+    # Gom nhiều camera vào MỘT lệnh gọi model. Đo trên RTX 3060:
+    # từng ảnh 86ms (12 ảnh/giây) -> lô 8-16 ảnh còn 13-17ms (~70 ảnh/giây).
+    vehicle_batch_size: int = Field(default=8, ge=1, le=32)
+    # Thời gian chờ gom lô. Với 20 camera × 2fps, yêu cầu đến mỗi ~24ms nên
+    # cần chờ đủ lâu mới gom được lô đầy; đổi lại độ trễ tăng thêm chừng đó.
+    vehicle_batch_wait_ms: float = Field(default=120.0, ge=0.0, le=500.0)
+    # Bỏ qua nhận diện xe nếu hàng đợi GPU đã dài hơn ngưỡng này.
+    # Hàng đợi FIFO dùng chung: N camera cùng đẩy yêu cầu thì khung hình bị
+    # xử lý trễ vài giây -> hộp vẽ ra lệch hẳn so với video đang xem.
+    # Bỏ bớt khung giữ cho hộp bám sát hình, thay vì xử lý muộn.
+    vehicle_max_queue_wait_ms: float = Field(default=900.0, ge=0.0, le=10_000.0)
     vehicle_track_max_missed_frames: int = Field(default=4, ge=0, le=30)
+    # Nguyên tắc hai ngưỡng (ByteTrack): detection yếu chỉ được phép NỐI TIẾP
+    # track đang có, còn TẠO track mới thì phải đạt ngưỡng cao này. Nhờ vậy
+    # vehicle_detection_confidence có thể để thấp mà không sinh hộp ảo.
+    vehicle_track_init_confidence: float = Field(default=0.35, ge=0.01, le=1.0)
+    # Số khung liên tiếp phải khớp trước khi hiện hộp (lọc nhiễu 1-2 khung).
+    vehicle_track_min_hits: int = Field(default=2, ge=1, le=10)
+    # Chỉ hiện hộp còn bám sát thực tế; vượt quá là hộp suy đoán đang trôi.
+    vehicle_track_max_display_missed: int = Field(default=1, ge=0, le=10)
+    # Ngưỡng IoU để coi hai track là trùng nhau trên cùng một xe.
+    vehicle_track_duplicate_iou: float = Field(default=0.65, ge=0.1, le=0.99)
     vehicle_tracking_video_lead_seconds: float = Field(
         default=0.45, ge=0.0, le=1.0
     )
+    # Xe phải xuất hiện đủ số khung này mới bị coi là "không đọc được biển".
+    unrecognized_min_track_hits: int = Field(default=4, ge=1, le=60)
+    # Ngưỡng tin cậy RIÊNG cho cột "không đọc được biển".
+    # vehicle_detection_confidence để rất thấp (0.05) nhằm không đứt khung
+    # tracking, nhưng cột này cần xe thật để người dùng kiểm tra thủ công.
+    unrecognized_min_score: float = Field(default=0.35, ge=0.01, le=1.0)
+    # Thời gian chờ sau khi xe rời khung, phòng biển số được nhận diện đến trễ.
+    unrecognized_grace_seconds: float = Field(default=6.0, ge=0.5, le=60.0)
     ai_cpu_threads: int = Field(default=2, ge=1, le=8)
     ai_resume_queue: bool = True
     ai_queue_max_items: int = Field(default=128, ge=1, le=10_000)

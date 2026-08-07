@@ -86,7 +86,7 @@ h1, h2, h3, p { margin-top: 0; }
 .accent-purple .stat-icon { color: #c4b5fd; background: rgba(167,139,250,.13); }
 .accent-amber .stat-icon { color: #fcd34d; background: rgba(247,185,85,.13); }
 
-.live-layout { display: grid; grid-template-columns: minmax(0, 2.25fr) minmax(300px, .75fr); gap: 20px; scroll-margin-top: 110px; }
+.live-layout { display: grid; grid-template-columns: minmax(0, 2.25fr) minmax(260px, .75fr) minmax(240px, .7fr); gap: 20px; scroll-margin-top: 110px; }
 .panel { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); box-shadow: var(--shadow); overflow: hidden; }
 .panel-heading { min-height: 82px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
 .panel-heading.compact { min-height: 74px; }
@@ -186,8 +186,14 @@ h1, h2, h3, p { margin-top: 0; }
 
 @media (max-width: 1280px) {
   .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .live-layout { grid-template-columns: minmax(0, 1.7fr) minmax(290px, .8fr); }
+  .live-layout { grid-template-columns: minmax(0, 1.7fr) minmax(250px, .8fr) minmax(220px, .7fr); }
   .event-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 1400px) {
+  /* Hai bảng bên phải xuống hàng dưới, khung camera chiếm cả hàng trên. */
+  .live-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .live-layout > .cameras-wrapper { grid-column: 1 / -1; }
 }
 
 @media (max-width: 980px) {
@@ -196,7 +202,7 @@ h1, h2, h3, p { margin-top: 0; }
   .nav-item { justify-content: center; padding: 0; }.nav-item.active::before { left: -12px; }
   .sidebar-status { justify-content: center; padding: 14px 0; }
   .main-shell { margin-left: 78px; }
-  .live-layout { grid-template-columns: 1fr; }
+  .live-layout, .live-layout:is(*) { grid-template-columns: 1fr; }
   .ai-panel { min-height: 420px; }
   .event-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -235,3 +241,56 @@ h1, h2, h3, p { margin-top: 0; }
 .timeline-segment.status-online { background: #22c55e; }
 .timeline-segment.status-no_ai { background: #eab308; }
 .timeline-segment.status-offline { background: #ef4444; }
+
+/* ---- Quản lý NVR & Camera ---- */
+.nvr-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.nvr-stat { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: rgba(255,255,255,.02); }
+.nvr-stat b { display: block; font-size: 20px; line-height: 1.2; }
+.nvr-stat span { font-size: 11px; color: var(--muted); }
+
+.nvr-list { display: flex; flex-direction: column; gap: 10px; }
+.nvr-card { border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.02); overflow: hidden; }
+.nvr-card-head { display: flex; align-items: center; gap: 12px; padding: 12px 14px; cursor: pointer; }
+.nvr-card-head:hover { background: rgba(255,255,255,.03); }
+.nvr-card-title { font-weight: 700; font-size: 14px; }
+.nvr-card-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.nvr-card-actions { display: flex; gap: 6px; margin-left: auto; }
+.nvr-card-actions button { height: 30px; padding: 0 10px; font-size: 11px; border-radius: 7px; border: 1px solid var(--line); background: rgba(255,255,255,.04); color: var(--text); cursor: pointer; }
+.nvr-card-actions button:hover:not(:disabled) { border-color: rgba(96,165,250,.5); background: rgba(59,130,246,.12); }
+.nvr-card-actions button:disabled { opacity: .5; cursor: default; }
+.nvr-card-actions button.danger:hover { border-color: rgba(239,68,68,.55); background: rgba(239,68,68,.14); }
+.nvr-card-body { border-top: 1px solid var(--line); padding: 10px 14px 14px; }
+.nvr-caret { transition: transform .18s; color: var(--muted); font-size: 11px; }
+.nvr-card.open .nvr-caret { transform: rotate(90deg); }
+
+.status-tag { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: .3px; }
+.status-tag i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.status-tag.online { color: #4ade80; background: rgba(34,197,94,.14); }
+.status-tag.offline { color: #f87171; background: rgba(239,68,68,.14); }
+.status-tag.unknown { color: #a1a1aa; background: rgba(161,161,170,.14); }
+
+.cam-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.cam-table th { text-align: left; padding: 7px 8px; color: var(--muted); font-size: 10px; letter-spacing: .5px; border-bottom: 1px solid var(--line); }
+.cam-table td { padding: 8px; border-bottom: 1px solid rgba(255,255,255,.05); }
+.cam-table tr:last-child td { border-bottom: none; }
+.cam-table .sub { color: var(--muted); font-size: 10px; }
+.cam-table button { height: 27px; padding: 0 9px; font-size: 11px; border-radius: 6px; border: 1px solid var(--line); background: rgba(255,255,255,.04); color: var(--text); cursor: pointer; }
+.cam-table button:hover { border-color: rgba(239,68,68,.55); background: rgba(239,68,68,.14); }
+
+.chan-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid rgba(255,255,255,.05); }
+.chan-row:last-child { border-bottom: none; }
+.chan-row:hover { background: rgba(255,255,255,.03); }
+.chan-row input[type=checkbox] { width: auto; margin: 0; }
+.chan-row .chan-name { font-size: 12px; }
+.chan-row .chan-url { font-size: 10px; color: var(--muted); font-family: ui-monospace, monospace; }
+.chan-status { margin-left: auto; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+.chan-status.online { color: #4ade80; background: rgba(34,197,94,.14); }
+.chan-status.offline { color: #f87171; background: rgba(239,68,68,.14); }
+.chan-status.unknown { color: #a1a1aa; background: rgba(161,161,170,.14); }
+
+.nvr-empty { padding: 26px; text-align: center; color: var(--muted); font-size: 12px; }
+
+@media (max-width: 680px) { .nvr-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.ai-tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; }
+.ai-tag.on { color: #4ade80; background: rgba(34,197,94,.14); }
+.ai-tag.off { color: #a1a1aa; background: rgba(161,161,170,.14); }

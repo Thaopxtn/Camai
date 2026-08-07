@@ -24,6 +24,10 @@ services:
       # go2rtc bản gốc phục vụ API ở đường dẫn gốc (không có tiền tố /go2rtc
       # như giá trị mặc định trong app/config.py), nên phải ghi đè ở đây:
       GO2RTC_URL: "http://go2rtc:1984"
+      # "video" là bắt buộc để có libnvcuvid.so.1 (NVDEC) trong container.
+      # Thiếu nó, ffmpeg giải mã HEVC bằng CPU: ~35% một lõi CHO MỖI camera,
+      # nên 8 lõi chỉ kham nổi khoảng 6 camera.
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,video"
     # Ví dụ ghi đè cấu hình khác (xem app/config.py):
     #   APP_TIMEZONE: Asia/Bangkok
     #   AI_FPS: "2.0"
@@ -35,4 +39,4 @@ services:
           devices:
             - driver: nvidia
               count: 1
-              capabilities: [gpu]
+              capabilities: [gpu, video]   # video = NVDEC giải mã bằng GPU
