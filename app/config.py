@@ -57,6 +57,10 @@ class Settings(BaseSettings):
         default=100, ge=1, le=3000
     )
     vehicle_half_precision: bool = True
+    # Chạy nhận diện xe ở tiến trình RIÊNG. Cùng lô 8 ảnh, cùng GPU, đo khi
+    # 21 camera đang chạy: tiến trình riêng 17,7ms/ảnh, trong tiến trình
+    # chính 1256ms/ảnh — các luồng camera bỏ đói luồng suy luận ở GIL.
+    vehicle_separate_process: bool = True
     # Gom nhiều camera vào MỘT lệnh gọi model. Đo trên RTX 3060:
     # từng ảnh 86ms (12 ảnh/giây) -> lô 8-16 ảnh còn 13-17ms (~70 ảnh/giây).
     vehicle_batch_size: int = Field(default=8, ge=1, le=32)

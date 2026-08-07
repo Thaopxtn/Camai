@@ -25,6 +25,7 @@ from .lpr import LprEngine
 from .plates import normalize_plate
 from .worker import EventProcessor, RecognitionWorker, LATEST_TRACKING_DATA
 from .vehicle import UltralyticsVehicleDetector
+from .inference_server import RemoteVehicleDetector
 from .schemas import (
     CameraCreate,
     CameraUpdate,
@@ -62,22 +63,38 @@ engine = LprEngine(
     device=settings.ai_device,
 )
 processor = EventProcessor(settings, database, engine)
-vehicle_detector = (
-    UltralyticsVehicleDetector(
-        settings.vehicle_model_path,
-        confidence_threshold=settings.vehicle_detection_confidence,
-        nms_threshold=settings.vehicle_nms_iou,
-        cpu_threads=settings.ai_cpu_threads,
-        device=settings.ai_device,
-        image_size=settings.vehicle_detection_image_size,
-        max_detections=settings.vehicle_max_detections,
-        half_precision=settings.vehicle_half_precision,
-        max_batch_size=settings.vehicle_batch_size,
-        batch_wait_ms=settings.vehicle_batch_wait_ms,
-    )
-    if settings.vehicle_detection_enabled
-    else None
-)
+
+VEHICLE_DETECTOR_KWARGS = {
+    "model_path": settings.vehicle_model_path,
+    "confidence_threshold": settings.vehicle_detection_confidence,
+    "nms_threshold": settings.vehicle_nms_iou,
+    "cpu_threads": settings.ai_cpu_threads,
+    "device": settings.ai_device,
+    "image_size": settings.vehicle_detection_image_size,
+    "max_detections": settings.vehicle_max_detections,
+    "half_precision": settings.vehicle_half_precision,
+    "max_batch_size": settings.vehicle_batch_size,
+    "batch_wait_ms": settings.vehicle_batch_wait_ms,
+}
+
+
+def build_vehicle_detector():
+    """Ưu tiên chạy nhận diện ở tiến trình riêng; hỏng thì lùi về tiến trình chính."""
+    if not settings.vehicle_detection_enabled:
+        return None
+    if settings.vehicle_separate_process:
+        try:
+            detector = RemoteVehicleDetector(dict(VEHICLE_DETECTOR_KWARGS))
+            LOGGER.info("Nhận diện xe chạy ở tiến trình riêng")
+            return detector
+        except Exception:
+            LOGGER.exception(
+                "Không tách được tiến trình nhận diện; chạy trong tiến trình chính"
+            )
+    return UltralyticsVehicleDetector(**VEHICLE_DETECTOR_KWARGS)
+
+
+vehicle_detector = build_vehicle_detector()
 workers: dict[str, RecognitionWorker] = {}
 ffmpeg_processes: dict[str, subprocess.Popen] = {}
 STATIC_DIR = Path(__file__).parent / "static"
@@ -260,6 +277,9 @@ async def lifespan(_: FastAPI):
         )
         for p in ffmpeg_processes.values():
             p.terminate()
+        closer = getattr(vehicle_detector, "close", None)
+        if callable(closer):
+            await asyncio.to_thread(closer)
 
 
 app = FastAPI(
