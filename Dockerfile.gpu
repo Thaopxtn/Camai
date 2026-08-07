@@ -21,8 +21,16 @@ RUN curl -sS https://bootstrap.pypa.io/get-pip.py | python3.12
 WORKDIR /srv/camai
 
 COPY requirements.txt .
-RUN sed -i 's/fast-alpr\[onnx\]/fast-alpr\[onnx-gpu\]/g' requirements.txt
-RUN echo "onnxruntime-gpu==1.19.2" >> requirements.txt
+# Ghim torch bản CUDA 12.6 TRƯỚC khi cài requirements.
+# Nếu không, ultralytics sẽ tự kéo torch mới nhất build cho CUDA 13 (cu130),
+# vượt quá driver NVIDIA của máy (chỉ hỗ trợ tới CUDA 12.7) => torch báo
+# "driver too old" và tự tụt về CPU (veh_provider=ultralytics:cpu, ~600ms/lần).
+# Cài torch cu126 trước => pip thấy torch>=1.8.0 đã thỏa, không nâng cấp nữa.
+RUN python3.12 -m pip install --no-cache-dir \
+        torch==2.12.1 torchvision==0.27.1 \
+        --index-url https://download.pytorch.org/whl/cu126
+# requirements.txt là nguồn chân lý cho các phần còn lại:
+#   onnxruntime-gpu[cuda,cudnn]>=1.21,<1.27  (extras tự kéo đúng lib CUDA/cuDNN)
 RUN python3.12 -m pip install --no-cache-dir -r requirements.txt
 RUN python3.12 -m pip install --no-cache-dir nvidia-cudnn-cu12
 
