@@ -58,10 +58,16 @@ def _server_main(
     Cả nhận diện xe và đọc biển số đều ở đây để dùng chung một GPU context.
     """
     logging.basicConfig(level=logging.INFO)
-    from .vehicle import UltralyticsVehicleDetector
 
     slots = [shared_memory.SharedMemory(name=name) for name in slot_names]
-    detector = UltralyticsVehicleDetector(**detector_kwargs)
+    # Mỗi tiến trình chỉ nạp mô hình nó phục vụ. Nạp cả hai ở MỌI tiến trình
+    # ngốn ~2.5GB mỗi cái; ba tiến trình là 7.5GB trên máy 9.7GB -> thrashing
+    # (đo được load 39 trong khi CPU mới dùng 41%).
+    detector = None
+    if detector_kwargs is not None:
+        from .vehicle import UltralyticsVehicleDetector
+
+        detector = UltralyticsVehicleDetector(**detector_kwargs)
     lpr = None
     if lpr_kwargs is not None:
         from .lpr import LprEngine
@@ -88,7 +94,7 @@ def _server_main(
                 frame = buffer.copy()
                 if kind == KIND_PLATE:
                     if lpr is None:
-                        raise RuntimeError("LPR chưa được bật ở tiến trình con")
+                        raise RuntimeError("Tiến trình này không phục vụ OCR")
                     payload = [
                         (
                             p.plate,
@@ -101,6 +107,8 @@ def _server_main(
                         for p in lpr.predict(frame)
                     ]
                 else:
+                    if detector is None:
+                        raise RuntimeError("Tiến trình này không phục vụ xe")
                     payload = [
                         (d.box, d.class_id, d.category, d.score)
                         for d in detector.predict(frame)
@@ -138,7 +146,8 @@ class RemoteVehicleDetector:
         *,
         lpr_kwargs: dict[str, Any] | None = None,
         slots: int = 32,
-        processes: int = 3,
+        vehicle_processes: int = 2,
+        plate_processes: int = 1,
         handler_threads: int = 4,
         start_timeout: float = 180.0,
     ) -> None:
@@ -159,28 +168,42 @@ class RemoteVehicleDetector:
         # CUDA đã khởi tạo ở tiến trình cha (LprEngine) nên fork() sẽ hỏng
         # context; bắt buộc dùng spawn.
         context = mp.get_context("spawn")
-        self._request_queue = context.Queue()
         self._result_queue = context.Queue()
-        # NHIỀU tiến trình con cùng rút từ một hàng đợi yêu cầu. Một tiến
-        # trình con là chưa đủ: nhét cả nhận diện xe lẫn OCR vào đó thì các
-        # luồng lại tranh chính GIL của nó (đo được: xe tụt từ 17,7ms lên
-        # 536ms). Client phân phối kết quả theo request_id nên con nào trả
-        # lời cũng được.
+        # Hàng đợi RIÊNG theo loại để mỗi tiến trình chỉ nạp mô hình nó cần.
+        # Một tiến trình con là chưa đủ (các luồng lại tranh chính GIL của
+        # nó: xe tụt từ 17,7ms lên 536ms), nhưng nhân bản cả hai mô hình ra
+        # mọi tiến trình lại hết RAM. Client phân phối kết quả theo
+        # request_id nên con nào trả lời cũng được.
+        # Nhận diện xe chạy trên MỌI khung (N camera × fps) nên nặng hơn OCR
+        # vốn chỉ chạy trên vùng có chuyển động. Đo ở 32 camera: 1 tiến trình
+        # xe + 2 OCR -> xe 1229ms còn OCR chỉ 56ms và hàng đợi rỗng, tức là
+        # chia ngược. Vì vậy mặc định nhiều tiến trình xe hơn.
+        self._queues: dict[str, Any] = {KIND_VEHICLE: context.Queue()}
+        specs = [
+            (KIND_VEHICLE, detector_kwargs, None)
+            for _ in range(max(1, vehicle_processes))
+        ]
+        if lpr_kwargs is not None:
+            self._queues[KIND_PLATE] = context.Queue()
+            for _ in range(max(1, plate_processes)):
+                specs.append((KIND_PLATE, None, lpr_kwargs))
+
         self._processes = [
             context.Process(
                 target=_server_main,
                 args=(
-                    self._request_queue,
+                    self._queues[kind],
                     self._result_queue,
                     [block.name for block in self._shm],
-                    detector_kwargs,
-                    lpr_kwargs,
+                    det_kwargs,
+                    engine_kwargs,
                     handler_threads,
                 ),
                 daemon=True,
             )
-            for _ in range(max(1, processes))
+            for kind, det_kwargs, engine_kwargs in specs
         ]
+        self._process_kinds = [kind for kind, _, _ in specs]
         for process in self._processes:
             process.start()
 
@@ -248,7 +271,8 @@ class RemoteVehicleDetector:
                 }
                 self._pending[request_id] = entry
 
-            self._request_queue.put((request_id, kind, slot, height, width))
+            queue_for_kind = self._queues.get(kind) or self._queues[KIND_VEHICLE]
+            queue_for_kind.put((request_id, kind, slot, height, width))
             sent_at = time.perf_counter()
             if not entry["done"].wait(timeout=self._start_timeout):
                 with self._pending_lock:
@@ -324,10 +348,10 @@ class RemoteVehicleDetector:
             return
         self._closed = True
         try:
-            # Mỗi tiến trình con cần một tín hiệu dừng; luồng nhận được sẽ
-            # đẩy lại None cho các luồng anh em trong cùng tiến trình.
-            for _ in self._processes:
-                self._request_queue.put(None)
+            # Mỗi tiến trình con cần một tín hiệu dừng trên ĐÚNG hàng đợi nó
+            # đang rút; luồng nhận được sẽ đẩy lại None cho các luồng anh em.
+            for kind in self._process_kinds:
+                self._queues[kind].put(None)
             for process in self._processes:
                 process.join(timeout=10)
         except Exception:

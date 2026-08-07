@@ -65,9 +65,12 @@ class Settings(BaseSettings):
     # 21 camera đang chạy: tiến trình riêng 17,7ms/ảnh, trong tiến trình
     # chính 1256ms/ảnh — các luồng camera bỏ đói luồng suy luận ở GIL.
     vehicle_separate_process: bool = True
-    # Số tiến trình suy luận. Một tiến trình là chưa đủ khi chạy cả nhận
-    # diện xe lẫn OCR: các luồng bên trong lại tranh chính GIL của nó.
-    vehicle_inference_processes: int = Field(default=3, ge=1, le=8)
+    # Số tiến trình suy luận, TÁCH RIÊNG theo loại: mỗi tiến trình chỉ nạp
+    # mô hình nó phục vụ (nạp cả hai ở mọi tiến trình thì hết RAM). Nhận diện
+    # xe chạy trên mọi khung nên cần nhiều hơn OCR (chỉ chạy ở vùng chuyển
+    # động). Mỗi tiến trình xe ~1.3GB, mỗi tiến trình OCR ~0.9GB.
+    vehicle_inference_processes: int = Field(default=2, ge=1, le=8)
+    plate_inference_processes: int = Field(default=1, ge=1, le=8)
     # Luồng mỗi tiến trình con. Ít thôi — nhiều luồng chỉ làm tranh GIL,
     # thà thêm tiến trình.
     vehicle_inference_threads: int = Field(default=4, ge=1, le=32)

@@ -89,7 +89,8 @@ def build_ai_backends():
             remote = RemoteVehicleDetector(
                 dict(VEHICLE_DETECTOR_KWARGS),
                 lpr_kwargs=dict(LPR_KWARGS),
-                processes=settings.vehicle_inference_processes,
+                vehicle_processes=settings.vehicle_inference_processes,
+                plate_processes=settings.plate_inference_processes,
                 handler_threads=settings.vehicle_inference_threads,
             )
             LOGGER.info("Nhận diện xe + đọc biển số chạy ở tiến trình riêng")
