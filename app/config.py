@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     # 21 camera đang chạy: tiến trình riêng 17,7ms/ảnh, trong tiến trình
     # chính 1256ms/ảnh — các luồng camera bỏ đói luồng suy luận ở GIL.
     vehicle_separate_process: bool = True
+    # Số tiến trình suy luận. Một tiến trình là chưa đủ khi chạy cả nhận
+    # diện xe lẫn OCR: các luồng bên trong lại tranh chính GIL của nó.
+    vehicle_inference_processes: int = Field(default=3, ge=1, le=8)
+    # Luồng mỗi tiến trình con. Ít thôi — nhiều luồng chỉ làm tranh GIL,
+    # thà thêm tiến trình.
+    vehicle_inference_threads: int = Field(default=4, ge=1, le=32)
     # Gom nhiều camera vào MỘT lệnh gọi model. Đo trên RTX 3060:
     # từng ảnh 86ms (12 ảnh/giây) -> lô 8-16 ảnh còn 13-17ms (~70 ảnh/giây).
     vehicle_batch_size: int = Field(default=8, ge=1, le=32)
@@ -101,9 +107,10 @@ class Settings(BaseSettings):
     ai_cpu_threads: int = Field(default=2, ge=1, le=8)
     ai_resume_queue: bool = True
     ai_queue_max_items: int = Field(default=128, ge=1, le=10_000)
-    # Số mục được chuyền thẳng trong bộ nhớ (không ghi JPEG ra đĩa). Giữ nhỏ
-    # vì mỗi mục ôm nguyên khung hình; vượt ngưỡng thì quay lại ghi đĩa để
-    # vẫn chịu được khởi động lại.
+    # Số mục được chuyền thẳng trong bộ nhớ (không ghi JPEG ra đĩa). Nhiều
+    # vùng chuyển động của CÙNG một khung chỉ tham chiếu chung một mảng nên
+    # tốn ít hơn vẻ ngoài. Vượt ngưỡng thì quay lại ghi đĩa để vẫn chịu được
+    # khởi động lại.
     ai_queue_memory_items: int = Field(default=4, ge=0, le=64)
     ai_queue_max_retries: int = Field(default=3, ge=0, le=20)
     ai_file_loop: bool = False

@@ -138,6 +138,8 @@ class RemoteVehicleDetector:
         *,
         lpr_kwargs: dict[str, Any] | None = None,
         slots: int = 32,
+        processes: int = 3,
+        handler_threads: int = 4,
         start_timeout: float = 180.0,
     ) -> None:
         self._detector_kwargs = detector_kwargs
@@ -159,18 +161,28 @@ class RemoteVehicleDetector:
         context = mp.get_context("spawn")
         self._request_queue = context.Queue()
         self._result_queue = context.Queue()
-        self._process = context.Process(
-            target=_server_main,
-            args=(
-                self._request_queue,
-                self._result_queue,
-                [block.name for block in self._shm],
-                detector_kwargs,
-                lpr_kwargs,
-            ),
-            daemon=True,
-        )
-        self._process.start()
+        # NHIỀU tiến trình con cùng rút từ một hàng đợi yêu cầu. Một tiến
+        # trình con là chưa đủ: nhét cả nhận diện xe lẫn OCR vào đó thì các
+        # luồng lại tranh chính GIL của nó (đo được: xe tụt từ 17,7ms lên
+        # 536ms). Client phân phối kết quả theo request_id nên con nào trả
+        # lời cũng được.
+        self._processes = [
+            context.Process(
+                target=_server_main,
+                args=(
+                    self._request_queue,
+                    self._result_queue,
+                    [block.name for block in self._shm],
+                    detector_kwargs,
+                    lpr_kwargs,
+                    handler_threads,
+                ),
+                daemon=True,
+            )
+            for _ in range(max(1, processes))
+        ]
+        for process in self._processes:
+            process.start()
 
         self._pending: dict[int, dict[str, Any]] = {}
         self._pending_lock = threading.Lock()
@@ -312,12 +324,17 @@ class RemoteVehicleDetector:
             return
         self._closed = True
         try:
-            self._request_queue.put(None)
-            self._process.join(timeout=10)
+            # Mỗi tiến trình con cần một tín hiệu dừng; luồng nhận được sẽ
+            # đẩy lại None cho các luồng anh em trong cùng tiến trình.
+            for _ in self._processes:
+                self._request_queue.put(None)
+            for process in self._processes:
+                process.join(timeout=10)
         except Exception:
             pass
-        if self._process.is_alive():
-            self._process.terminate()
+        for process in self._processes:
+            if process.is_alive():
+                process.terminate()
         for block in self._shm:
             try:
                 block.close()

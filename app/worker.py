@@ -944,26 +944,24 @@ class FFmpegRawCapture:
         if self._released or stdout is None:
             return False, None
 
-        chunks: list[bytes] = []
-        remaining = self._frame_bytes
-        while remaining > 0 and not self._released:
+        # Đọc THẲNG vào mảng numpy. Cách cũ (read -> gom mảnh -> join ->
+        # copy) tốn 32% CPU của cả tiến trình vì mỗi khung 2.7MB phải chép
+        # thêm hai lần. np.empty không xoá nền, readinto ghi đè toàn bộ, nên
+        # không còn lần chép thừa nào; mảng cũng tự sở hữu bộ nhớ và ghi được.
+        frame = np.empty((self.height, self.width, 3), dtype=np.uint8)
+        view = memoryview(frame.reshape(-1).data)
+        filled = 0
+        while filled < self._frame_bytes and not self._released:
             try:
-                chunk = stdout.read(remaining)
+                read = stdout.readinto(view[filled:])
             except (OSError, ValueError):
                 return False, None
-            if not chunk:
+            if not read:
                 return False, None
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        if remaining > 0:
+            filled += read
+        if filled < self._frame_bytes:
             return False, None
-
-        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
-        frame = np.frombuffer(raw, dtype=np.uint8).reshape(
-            self.height, self.width, 3
-        )
-        # frombuffer trả mảng chỉ-đọc; nhiều hàm cv2 cần mảng ghi được.
-        return True, frame.copy()
+        return True, frame
 
     def set(self, _prop: int, _value: float) -> bool:
         return False
