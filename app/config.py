@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     # xe chạy trên mọi khung nên cần nhiều hơn OCR (chỉ chạy ở vùng chuyển
     # động). Mỗi tiến trình xe ~1.3GB, mỗi tiến trình OCR ~0.9GB.
     vehicle_inference_processes: int = Field(default=2, ge=1, le=8)
-    plate_inference_processes: int = Field(default=1, ge=1, le=8)
+    plate_inference_processes: int = Field(default=2, ge=1, le=8)
     # Luồng mỗi tiến trình con. Ít thôi — nhiều luồng chỉ làm tranh GIL,
     # thà thêm tiến trình.
     vehicle_inference_threads: int = Field(default=4, ge=1, le=32)
