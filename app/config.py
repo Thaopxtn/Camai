@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     # mô hình nó phục vụ (nạp cả hai ở mọi tiến trình thì hết RAM). Nhận diện
     # xe chạy trên mọi khung nên cần nhiều hơn OCR (chỉ chạy ở vùng chuyển
     # động). Mỗi tiến trình xe ~1.3GB, mỗi tiến trình OCR ~0.9GB.
+    # 2+2 là điểm cân bằng ĐO ĐƯỢC, thử tăng đều kém hơn:
+    #   3 xe + 2 OCR trên 8 lõi : xe 282ms nhưng OCR 608ms, hàng đợi 82->208
+    #   3 xe + 2 OCR trên 10 lõi: xe 308ms nhưng OCR 230ms, hàng đợi 34-54
+    #   2 xe + 2 OCR            : xe 452ms, OCR 63-86ms, hàng đợi 0-5
+    # Thêm tiến trình xe làm nhận diện xe nhanh lên nhưng bỏ đói OCR, và
+    # tổng thông lượng giảm — nhiều tiến trình cùng tranh MỘT GPU thì chi
+    # phí chuyển ngữ cảnh lấn át phần lợi.
     vehicle_inference_processes: int = Field(default=2, ge=1, le=8)
     plate_inference_processes: int = Field(default=2, ge=1, le=8)
     # Luồng mỗi tiến trình con. Ít thôi — nhiều luồng chỉ làm tranh GIL,
