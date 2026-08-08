@@ -45,6 +45,12 @@ class NvrPublic(BaseModel):
     status: str
     last_seen_at: str | None = None
     camera_count: int = 0
+    # Sức khoẻ thật: đếm bao nhiêu camera của đầu ghi này đang thực sự có luồng.
+    # "NVR trực tuyến" mà 0/19 camera có hình là hỏng, chỉ nhìn status không thấy.
+    cameras_streaming: int = 0
+    cameras_enabled: int = 0
+    # Lý do cụ thể khi kiểm tra hỏng: sai mật khẩu khác hẳn với không tới được.
+    status_detail: str | None = None
 
 
 class CameraCreate(StrictRequestModel):
@@ -90,6 +96,16 @@ class CameraUpdate(StrictRequestModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     location: str | None = Field(default=None, min_length=1, max_length=200)
     enabled: bool | None = None
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+
+
+class CameraBulkAction(StrictRequestModel):
+    """Thao tác hàng loạt trên nhiều camera đã chọn."""
+
+    ids: list[str] = Field(min_length=1, max_length=512)
+    action: Literal["enable", "disable", "delete", "location"]
+    location: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class CameraPublic(BaseModel):
@@ -102,6 +118,9 @@ class CameraPublic(BaseModel):
     channel: int | None = None
     stream_key: str | None = None
     enabled: bool = True
+    quality: Literal["high", "sub"] = "high"
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 def camera_to_public(camera: dict[str, Any]) -> dict[str, Any]:
@@ -120,4 +139,7 @@ def camera_to_public(camera: dict[str, Any]) -> dict[str, Any]:
         channel=camera.get("channel"),
         stream_key=camera.get("stream_key"),
         enabled=bool(camera.get("enabled", 1)),
+        quality="sub" if camera.get("quality") == "sub" else "high",
+        latitude=camera.get("latitude"),
+        longitude=camera.get("longitude"),
     ).model_dump()

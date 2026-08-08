@@ -249,6 +249,11 @@ h1, h2, h3, p { margin-top: 0; }
 .nvr-stat span { font-size: 11px; color: var(--muted); }
 
 .nvr-list { display: flex; flex-direction: column; gap: 10px; }
+/* flex-shrink mặc định là 1: trong flex column có max-height, các thẻ bị BÓP LẠI
+   cho vừa khung thay vì tràn ra. Cộng với overflow:hidden của .nvr-card thì
+   phần dư bị cắt câm lặng — danh sách báo scrollHeight == clientHeight nên
+   không có thanh cuộn, các dòng dưới nằm ngoài màn hình và KHÔNG bấm được. */
+.nvr-list > * { flex: 0 0 auto; }
 .nvr-card { border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.02); overflow: hidden; }
 .nvr-card-head { display: flex; align-items: center; gap: 12px; padding: 12px 14px; cursor: pointer; }
 .nvr-card-head:hover { background: rgba(255,255,255,.03); }
@@ -269,13 +274,92 @@ h1, h2, h3, p { margin-top: 0; }
 .status-tag.offline { color: #f87171; background: rgba(239,68,68,.14); }
 .status-tag.unknown { color: #a1a1aa; background: rgba(161,161,170,.14); }
 
-.cam-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+/* Bảng rộng thì tự cuộn ngang trong khung của nó, KHÔNG bóp cột cho vừa —
+   tên camera và vị trí bị ép xuống 3-4 dòng thì đọc bằng mắt không kịp. */
+.cam-table-wrap { overflow-x: auto; }
+.cam-table { width: 100%; min-width: 860px; border-collapse: collapse; font-size: 12px; }
+.cam-table td:nth-child(2) { min-width: 230px; }
+.cam-table td:nth-child(4) { min-width: 140px; }
+.cam-table .cam-loc { white-space: nowrap; }
 .cam-table th { text-align: left; padding: 7px 8px; color: var(--muted); font-size: 10px; letter-spacing: .5px; border-bottom: 1px solid var(--line); }
 .cam-table td { padding: 8px; border-bottom: 1px solid rgba(255,255,255,.05); }
 .cam-table tr:last-child td { border-bottom: none; }
 .cam-table .sub { color: var(--muted); font-size: 10px; }
 .cam-table button { height: 27px; padding: 0 9px; font-size: 11px; border-radius: 6px; border: 1px solid var(--line); background: rgba(255,255,255,.04); color: var(--text); cursor: pointer; }
-.cam-table button:hover { border-color: rgba(239,68,68,.55); background: rgba(239,68,68,.14); }
+/* Chỉ nút xoá mới tô đỏ khi rê chuột. Trước đây mọi nút đều đỏ nên "Sửa" và
+   "Bật AI" trông như thao tác phá huỷ. */
+.cam-table button:hover { border-color: rgba(96,165,250,.5); background: rgba(59,130,246,.12); }
+.cam-table button.danger:hover { border-color: rgba(239,68,68,.55); background: rgba(239,68,68,.14); }
+
+.status-tag.unauthorized { color: #fcd34d; background: rgba(247,185,85,.16); }
+
+/* Sức khoẻ thật của đầu ghi: "trực tuyến" mà 0/19 camera có hình vẫn là hỏng. */
+.nvr-health { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.nvr-health-bar { width: 88px; height: 4px; border-radius: 999px; background: rgba(151,177,210,.18); overflow: hidden; }
+.nvr-health-bar i { display: block; height: 100%; border-radius: 999px; background: #4ade80; }
+.nvr-health.warn .nvr-health-bar i { background: var(--amber); }
+.nvr-health.down .nvr-health-bar i { background: var(--danger); }
+.nvr-health span { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.nvr-detail { margin-top: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: rgba(255,255,255,.02); font-size: 11px; color: var(--muted); line-height: 1.5; }
+.nvr-detail.bad { border-color: rgba(247,185,85,.35); color: #fcd34d; background: rgba(247,185,85,.07); }
+
+/* Ảnh camera: nhìn hình biết ngay camera nào đang chĩa đi đâu, không phải đoán qua tên. */
+.cam-thumb { position: relative; width: 96px; height: 54px; flex: 0 0 auto; border-radius: 6px; overflow: hidden; background: #050d18; border: 1px solid var(--line); }
+.cam-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cam-thumb.is-empty::after { content: "Chưa có hình"; position: absolute; inset: 0; display: grid; place-items: center; color: rgba(151,177,210,.5); font-size: 9px; letter-spacing: .4px; }
+.cam-cell { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.cam-cell > div { min-width: 0; }
+
+.cam-state { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; white-space: nowrap; }
+.cam-state i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.cam-state.live { color: #4ade80; background: rgba(34,197,94,.14); }
+.cam-state.warn { color: #fcd34d; background: rgba(247,185,85,.14); }
+.cam-state.down { color: #f87171; background: rgba(239,68,68,.14); }
+.cam-state.off { color: #a1a1aa; background: rgba(161,161,170,.14); }
+
+.cam-loc { display: inline-flex; align-items: center; gap: 5px; }
+.cam-loc svg { width: 12px; opacity: .6; }
+.cam-pin { margin-top: 2px; font-size: 10px; color: rgba(151,177,210,.45); font-variant-numeric: tabular-nums; }
+.cam-pin.has { color: #67e8f9; }
+
+/* Chọn nhiều camera */
+.pick-cell { width: 34px; text-align: center; }
+.pick-box { width: 15px; height: 15px; margin: 0; accent-color: var(--blue); cursor: pointer; }
+.cam-table tr.is-picked { background: rgba(59,130,246,.10); }
+
+.bulk-bar { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; padding: 10px 14px; border: 1px solid rgba(96,165,250,.45); border-radius: 10px; background: rgba(59,130,246,.12); }
+.bulk-bar[hidden] { display: none; }
+.bulk-bar strong { font-size: 13px; }
+.bulk-actions { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.bulk-actions button { height: 30px; padding: 0 12px; font-size: 11px; font-weight: 650; border-radius: 7px; border: 1px solid var(--line); background: rgba(255,255,255,.05); color: var(--text); cursor: pointer; }
+.bulk-actions button:hover { border-color: rgba(96,165,250,.6); background: rgba(59,130,246,.18); }
+.bulk-actions button.danger:hover { border-color: rgba(239,68,68,.6); background: rgba(239,68,68,.16); }
+
+/* Bản đồ */
+.map-modal { width: 1080px; max-width: 95vw; }
+.map-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.map-head-actions { display: flex; align-items: center; gap: 10px; }
+.map-head-actions a { display: inline-flex; align-items: center; height: 34px; padding: 0 14px; border-radius: 8px; font-size: 12px; text-decoration: none; }
+.map-body { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 14px; height: min(60vh, 520px); }
+.map-side { display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: rgba(255,255,255,.02); }
+.map-count { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.map-camera-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 3px; }
+.map-camera-list > * { flex: 0 0 auto; }
+.map-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 9px; border: 0; border-radius: 8px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
+.map-item:hover { background: rgba(255,255,255,.05); }
+.map-item.active { background: rgba(59,130,246,.2); }
+.map-item .cam-state { padding: 0; background: none; }
+.map-item-copy { display: grid; gap: 1px; min-width: 0; }
+.map-item-copy strong { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-item-copy small { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-stage { position: relative; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--bg); }
+.map-stage iframe { width: 100%; height: 100%; border: 0; display: block; }
+.map-stage iframe[hidden] { display: none; }
+.map-empty { position: absolute; inset: 0; display: grid; align-content: center; justify-items: center; gap: 8px; padding: 24px; text-align: center; }
+.map-empty[hidden] { display: none; }
+.map-empty strong { font-size: 14px; }
+.map-empty span { color: var(--muted); font-size: 12px; max-width: 46ch; line-height: 1.6; }
+.map-note { margin: 12px 0 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
 
 .chan-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid rgba(255,255,255,.05); }
 .chan-row:last-child { border-bottom: none; }

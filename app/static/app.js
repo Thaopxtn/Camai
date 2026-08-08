@@ -36,12 +36,6 @@ const elements = {
   cameraNvrSelect: document.querySelector("#camera_nvr_select"),
   cameraChannelSelect: document.querySelector("#camera_channel_select"),
   scanNvrChannelsBtn: document.querySelector("#scan-nvr-channels-btn"),
-  manageNvrBtn: document.querySelector("#manage-nvr-btn"),
-  nvrModal: document.querySelector("#nvr-modal"),
-  nvrFormModal: document.querySelector("#nvr-form-modal"),
-  nvrForm: document.querySelector("#nvr-form"),
-  nvrList: document.querySelector("#nvr-list"),
-  addNvrBtn: document.querySelector("#add-nvr-btn"),
   submitBtn: document.querySelector("#camera-submit-btn"),
   cameraFilter: document.querySelector("#camera-filter"),
   vehicleTypeFilter: document.querySelector("#vehicle-type-filter"),
@@ -514,6 +508,54 @@ function startTrackingSockets() {
   state.cameras.forEach((camera) => connectCameraTracking(camera.id));
 }
 
+// Trình phát nối THẲNG go2rtc thay vì qua proxy /go2rtc/ của backend: tiến
+// trình Python đọc khung cho hàng chục camera nên nghẽn GIL, mọi yêu cầu qua nó
+// mất 15-60s và trình duyệt bỏ cuộc trước khi luồng kịp mở. Cổng 1984 do
+// docker-compose.yml mở, chỉ bind 127.0.0.1.
+const GO2RTC_ORIGIN = `${location.protocol}//${location.hostname}:1984`;
+
+function streamPlayerUrl(cameraId) {
+  return `${GO2RTC_ORIGIN}/stream.html?src=${cameraId}&mode=webrtc,mse`;
+}
+
+// Mỗi luồng là một bộ giải mã video riêng. Mở cả 21 camera cùng lúc làm trình
+// duyệt cạn tài nguyên (ERR_INSUFFICIENT_RESOURCES) và KHÔNG ô nào phát được.
+// Chỉ giữ các ô đang nhìn thấy, tối đa MAX_LIVE_STREAMS luồng chạy song song.
+const MAX_LIVE_STREAMS = 6;
+const visibleFrames = new Set();
+let liveStreamObserver = null;
+
+function syncLiveStreams() {
+  const frames = [...elements.camerasContainer.querySelectorAll("iframe[data-src]")];
+  // frames giữ thứ tự DOM nên khi quá tải sẽ ưu tiên các ô ở trên.
+  const keep = new Set(frames.filter((frame) => visibleFrames.has(frame)).slice(0, MAX_LIVE_STREAMS));
+  for (const frame of frames) {
+    const mounted = frame.dataset.mounted === "1";
+    if (keep.has(frame) && !mounted) {
+      frame.dataset.mounted = "1";
+      frame.src = frame.dataset.src;
+    } else if (!keep.has(frame) && mounted) {
+      delete frame.dataset.mounted;
+      frame.src = "about:blank";
+    }
+  }
+}
+
+function observeLiveStreams() {
+  if (liveStreamObserver) liveStreamObserver.disconnect();
+  visibleFrames.clear();
+  liveStreamObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) visibleFrames.add(entry.target);
+      else visibleFrames.delete(entry.target);
+    }
+    syncLiveStreams();
+  }, { rootMargin: "150px 0px" });
+  elements.camerasContainer
+    .querySelectorAll("iframe[data-src]")
+    .forEach((frame) => liveStreamObserver.observe(frame));
+}
+
 async function loadCameras() {
   const data = await request("/api/cameras");
   state.cameras = data.items || [];
@@ -539,12 +581,12 @@ async function loadCameras() {
       videoStage = `<video src="/videos/${fileName}" autoplay muted controls playsinline style="width: 100%; height: 100%; object-fit: cover; border-radius: 8px;"></video>
       <div class="video-overlay"><span>Upload</span><span>One-shot</span></div>`;
     } else {
-      const streamUrl = `/go2rtc/stream.html?src=${cam.id}&mode=webrtc,mse`;
-      videoStage = `<iframe id="frame-${cam.id}" src="${streamUrl}" title="Luồng camera WebRTC" allow="autoplay; fullscreen" loading="eager"></iframe>
+      // Không đặt src ngay: gắn luồng khi ô lọt vào màn hình (xem observeLiveStreams).
+      videoStage = `<iframe id="frame-${cam.id}" data-src="${streamPlayerUrl(cam.id)}" title="Luồng camera WebRTC" allow="autoplay; fullscreen"></iframe>
           <div class="video-overlay"><span>WebRTC</span><span>Độ trễ thấp</span></div>`;
     }
 
-    const reloadUrl = isFile ? '' : `/go2rtc/stream.html?src=${cam.id}&mode=webrtc,mse`;
+    const reloadUrl = isFile ? '' : streamPlayerUrl(cam.id);
 
     return `
       <article class="panel live-panel">
@@ -572,6 +614,7 @@ async function loadCameras() {
         </div>
       </article>`;
   }).join("");
+  observeLiveStreams();
   startTrackingSockets();
 }
 
@@ -680,487 +723,6 @@ tabs.forEach(tab => {
   });
 });
 
-// NVR Logic
-// ============ Quản lý NVR & Camera ============
-const nvrState = {
-  nvrs: [],
-  cameras: [],
-  expanded: new Set(),
-  busy: new Set(),
-  discovery: { nvrId: null, channels: [], selected: new Set() },
-};
-
-const STATUS_LABEL = { online: "Trực tuyến", offline: "Mất kết nối", unknown: "Chưa rõ" };
-
-function statusTag(status) {
-  const key = STATUS_LABEL[status] ? status : "unknown";
-  return `<span class="status-tag ${key}"><i></i>${STATUS_LABEL[key]}</span>`;
-}
-
-function renderNvrStats() {
-  const el = document.querySelector("#nvr-stats");
-  if (!el) return;
-  const online = nvrState.nvrs.filter((n) => n.status === "online").length;
-  const fromNvr = nvrState.cameras.filter((c) => c.nvr_id).length;
-  el.innerHTML = `
-    <div class="nvr-stat"><b>${nvrState.nvrs.length}</b><span>Đầu ghi NVR</span></div>
-    <div class="nvr-stat"><b>${online}</b><span>NVR trực tuyến</span></div>
-    <div class="nvr-stat"><b>${nvrState.cameras.length}</b><span>Tổng camera</span></div>
-    <div class="nvr-stat"><b>${fromNvr}</b><span>Camera từ NVR</span></div>`;
-}
-
-function cameraRow(c) {
-  const on = c.enabled !== false;
-  return `<tr>
-    <td><div>${escapeHtml(c.name)}</div><div class="sub">${escapeHtml(c.stream_key || c.source_label || "")}</div></td>
-    <td>${c.channel ?? "-"}</td>
-    <td>${escapeHtml(c.location)}</td>
-    <td><span class="ai-tag ${on ? "on" : "off"}">${on ? "Bật" : "Tắt"}</span></td>
-    <td style="white-space: nowrap;">
-      <button type="button" data-act="edit-cam" data-id="${c.id}">Sửa</button>
-      <button type="button" data-act="toggle-cam" data-id="${c.id}" data-on="${on ? 1 : 0}">${on ? "Tắt AI" : "Bật AI"}</button>
-      <button type="button" data-act="del-cam" data-id="${c.id}" data-name="${escapeHtml(c.name)}">Xóa</button>
-    </td>
-  </tr>`;
-}
-
-function renderNvrList() {
-  const list = document.querySelector("#nvr-list");
-  if (!list) return;
-
-  const standalone = nvrState.cameras.filter((c) => !c.nvr_id);
-  if (nvrState.nvrs.length === 0 && standalone.length === 0) {
-    list.innerHTML = `<div class="nvr-empty">Chưa có đầu ghi nào. Bấm <strong>Thêm NVR</strong> để bắt đầu.</div>`;
-    return;
-  }
-
-  const cards = nvrState.nvrs.map((nvr) => {
-    const open = nvrState.expanded.has(nvr.id);
-    const busy = nvrState.busy.has(nvr.id);
-    const cams = nvrState.cameras.filter((c) => c.nvr_id === nvr.id);
-    const body = !open
-      ? ""
-      : `<div class="nvr-card-body">${
-          cams.length === 0
-            ? `<div class="nvr-empty">Chưa có camera nào. Bấm <strong>Dò kênh</strong> để thêm.</div>`
-            : `<table class="cam-table">
-                 <thead><tr><th>CAMERA</th><th>KÊNH</th><th>VỊ TRÍ</th><th>AI</th><th style="width:118px"></th></tr></thead>
-                 <tbody>${cams.map(cameraRow).join("")}</tbody>
-               </table>`
-        }</div>`;
-
-    return `<div class="nvr-card ${open ? "open" : ""}" data-id="${nvr.id}">
-      <div class="nvr-card-head" data-act="toggle" data-id="${nvr.id}">
-        <span class="nvr-caret">▶</span>
-        <div>
-          <div class="nvr-card-title">${escapeHtml(nvr.name)}</div>
-          <div class="nvr-card-meta">${escapeHtml(nvr.vendor)} • ${escapeHtml(nvr.host)} • HTTP ${nvr.http_port} • RTSP ${nvr.rtsp_port} • ${nvr.camera_count} camera</div>
-        </div>
-        ${statusTag(nvr.status)}
-        <div class="nvr-card-actions">
-          <button type="button" data-act="probe" data-id="${nvr.id}" ${busy ? "disabled" : ""}>${busy ? "Đang kiểm tra…" : "Kiểm tra"}</button>
-          <button type="button" data-act="discover" data-id="${nvr.id}" ${busy ? "disabled" : ""}>Dò kênh</button>
-          <button type="button" data-act="edit" data-id="${nvr.id}">Sửa</button>
-          <button type="button" class="danger" data-act="del-nvr" data-id="${nvr.id}">Xóa</button>
-        </div>
-      </div>
-      ${body}
-    </div>`;
-  });
-
-  if (standalone.length > 0) {
-    cards.push(`<div class="nvr-card open">
-      <div class="nvr-card-head" style="cursor:default">
-        <div><div class="nvr-card-title">Camera độc lập</div>
-        <div class="nvr-card-meta">Thêm trực tiếp bằng link RTSP hoặc video tải lên</div></div>
-      </div>
-      <div class="nvr-card-body">
-        <table class="cam-table">
-          <thead><tr><th>CAMERA</th><th>KÊNH</th><th>VỊ TRÍ</th><th>AI</th><th style="width:118px"></th></tr></thead>
-          <tbody>${standalone.map(cameraRow).join("")}</tbody>
-        </table>
-      </div>
-    </div>`);
-  }
-
-  list.innerHTML = cards.join("");
-}
-
-async function loadNvrs() {
-  try {
-    const [nvrs, cams] = await Promise.all([
-      request("/api/nvrs"),
-      request("/api/cameras").then((r) => r.items || []),
-    ]);
-    nvrState.nvrs = nvrs;
-    nvrState.cameras = cams;
-    renderNvrStats();
-    renderNvrList();
-
-    // Dropdown NVR trong form thêm camera lẻ
-    if (elements.cameraNvrSelect) {
-      const prev = elements.cameraNvrSelect.value;
-      elements.cameraNvrSelect.innerHTML =
-        '<option value="">Chọn NVR...</option>' +
-        nvrs.map((n) => `<option value="${n.id}">${escapeHtml(n.name)}</option>`).join("");
-      elements.cameraNvrSelect.value = prev;
-    }
-  } catch (err) {
-    console.error("Failed to load NVRs", err);
-  }
-}
-
-function openNvrForm(nvr) {
-  const form = elements.nvrForm;
-  form.reset();
-  const isEdit = Boolean(nvr);
-  document.querySelector("#nvr-form-title").textContent = isEdit ? "Sửa NVR" : "Thêm NVR Mới";
-  document.querySelector("#nvr-form-id").value = isEdit ? nvr.id : "";
-  document.querySelector("#nvr-password-label").textContent = isEdit
-    ? "Mật khẩu mới (bỏ trống = giữ nguyên):"
-    : "Mật khẩu:";
-  const pwd = document.querySelector("#nvr-form-password");
-  pwd.required = !isEdit;
-  pwd.value = "";
-  if (isEdit) {
-    form.name.value = nvr.name;
-    form.vendor.value = nvr.vendor;
-    form.host.value = nvr.host;
-    form.http_port.value = nvr.http_port;
-    form.tcp_port.value = nvr.tcp_port;
-    form.rtsp_port.value = nvr.rtsp_port;
-    form.username.value = nvr.username || "";
-  }
-  elements.nvrFormModal.showModal();
-}
-
-function renderDiscovery() {
-  const list = document.querySelector("#discovery-list");
-  const onlyOnline = document.querySelector("#discovery-only-online").checked;
-  // Dùng CHUNG một bộ lọc với phần chọn/nhập, tránh cảnh "thấy 45 dòng
-  // nhưng Chọn tất cả chỉ lấy 19".
-  const rows = visibleDiscoveryRows();
-  const nvr = nvrState.nvrs.find((n) => n.id === nvrState.discovery.nvrId);
-
-  if (rows.length === 0) {
-    list.innerHTML = `<div class="nvr-empty">Không còn kênh nào để thêm${
-      onlyOnline ? '. Thử bỏ chọn "Chỉ kênh có tín hiệu".' : "."
-    }</div>`;
-  } else {
-    list.innerHTML = rows
-      .map((ch) => {
-        const checked = nvrState.discovery.selected.has(ch.channel) ? "checked" : "";
-        return `<label class="chan-row">
-          <input type="checkbox" data-ch="${ch.channel}" ${checked}>
-          <span>
-            <div class="chan-name">Kênh ${ch.channel} — ${escapeHtml(ch.name || "")}</div>
-            <div class="chan-url">rtsp://${escapeHtml(nvr ? nvr.host : "")}:${nvr ? nvr.rtsp_port : ""}/…channel=${ch.channel}</div>
-          </span>
-          <span class="chan-status ${ch.status}">${
-            ch.status === "online" ? "Có tín hiệu" : ch.status === "offline" ? "Mất tín hiệu" : "Chưa rõ"
-          }</span>
-        </label>`;
-      })
-      .join("");
-  }
-
-  updateDiscoveryFooter();
-}
-
-function visibleDiscoveryRows() {
-  const onlyOnline = document.querySelector("#discovery-only-online").checked;
-  const notImported = nvrState.discovery.channels.filter((ch) => !ch.imported);
-  // Lúc đang dò: hiện hết để người dùng thấy danh sách (thao tác đã bị khoá).
-  if (nvrState.discovery.probing) return notImported;
-  // Dò xong: "Chỉ kênh có tín hiệu" phải nghĩa là ĐÚNG kênh online. Nhận cả
-  // "chưa rõ" chính là lý do trước đây nhập nhầm 45 kênh chết.
-  return onlyOnline
-    ? notImported.filter((ch) => ch.status === "online")
-    : notImported;
-}
-
-/** Cập nhật số đếm mà KHÔNG vẽ lại danh sách.
- *  Vẽ lại sẽ thay mới các ô tích -> mất lựa chọn và nhảy về đầu danh sách. */
-function updateDiscoveryFooter() {
-  const rows = visibleDiscoveryRows();
-  const count = nvrState.discovery.selected.size;
-  const probing = nvrState.discovery.probing === true;
-
-  const label = document.querySelector("#discovery-count");
-  label.textContent = probing
-    ? "Đang dò tín hiệu, vui lòng đợi…"
-    : `${count} đang chọn`;
-
-  // Khoá trong lúc dò: chưa biết kênh nào sống thì chọn/nhập dễ vơ cả kênh chết.
-  const importBtn = document.querySelector("#discovery-import-btn");
-  importBtn.disabled = probing || count === 0;
-  importBtn.textContent = count > 0 ? `Thêm ${count} camera` : "Thêm camera";
-
-  const all = document.querySelector("#discovery-select-all");
-  all.disabled = probing;
-  all.checked =
-    !probing && rows.length > 0 && rows.every((ch) => nvrState.discovery.selected.has(ch.channel));
-  document
-    .querySelectorAll("#discovery-list input[type=checkbox]")
-    .forEach((box) => {
-      box.disabled = probing;
-    });
-}
-
-async function runDiscovery(nvrId) {
-  nvrState.busy.add(nvrId);
-  renderNvrList();
-  try {
-    const res = await request(`/api/nvrs/${nvrId}/discover`, { method: "POST" });
-    nvrState.discovery = { nvrId, channels: res.channels || [], selected: new Set() };
-    const nvr = nvrState.nvrs.find((n) => n.id === nvrId);
-    document.querySelector("#discovery-title").textContent = `Chọn kênh để thêm — ${nvr ? nvr.name : ""}`;
-    renderDiscovery();
-    document.querySelector("#discovery-modal").showModal();
-    // Trạng thái từ CGI thường không có; dò tín hiệu thật qua RTSP ở nền.
-    probeChannelSignals(nvrId);
-  } catch (err) {
-    showToast("Lỗi dò kênh: " + err.message, true);
-  } finally {
-    nvrState.busy.delete(nvrId);
-    renderNvrList();
-  }
-}
-
-async function probeChannelSignals(nvrId) {
-  const pending = nvrState.discovery.channels.filter(
-    (ch) => !ch.imported && ch.status === "unknown"
-  );
-  if (pending.length === 0) return;
-
-  const banner = document.querySelector("#discovery-probing");
-  if (banner) banner.style.display = "block";
-  nvrState.discovery.probing = true;
-  updateDiscoveryFooter();
-  try {
-    const res = await request(`/api/nvrs/${nvrId}/probe-channels`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channels: pending.map((c) => c.channel) }),
-    });
-    // Người dùng có thể đã đóng modal hoặc dò NVR khác trong lúc chờ.
-    if (nvrState.discovery.nvrId !== nvrId) return;
-    const map = res.channels || {};
-    nvrState.discovery.channels.forEach((ch) => {
-      const status = map[ch.channel] ?? map[String(ch.channel)];
-      if (status) ch.status = status;
-    });
-    renderDiscovery();
-  } catch (err) {
-    console.warn("Channel probe failed", err);
-  } finally {
-    if (banner) banner.style.display = "none";
-    if (nvrState.discovery.nvrId === nvrId) {
-      nvrState.discovery.probing = false;
-      updateDiscoveryFooter();
-    }
-  }
-}
-
-if (elements.manageNvrBtn)
-  elements.manageNvrBtn.addEventListener("click", () => {
-    loadNvrs();
-    elements.nvrModal.showModal();
-  });
-
-const refreshNvrBtn = document.querySelector("#refresh-nvr-btn");
-if (refreshNvrBtn) refreshNvrBtn.addEventListener("click", () => loadNvrs());
-
-if (elements.addNvrBtn) elements.addNvrBtn.addEventListener("click", () => openNvrForm(null));
-
-// Uỷ quyền sự kiện cho toàn bộ danh sách NVR
-const nvrListEl = document.querySelector("#nvr-list");
-if (nvrListEl)
-  nvrListEl.addEventListener("click", async (e) => {
-    const target = e.target.closest("[data-act]");
-    if (!target) return;
-    const { act, id } = target.dataset;
-
-    if (act === "toggle") {
-      nvrState.expanded.has(id) ? nvrState.expanded.delete(id) : nvrState.expanded.add(id);
-      renderNvrList();
-      return;
-    }
-    e.stopPropagation();
-
-    if (act === "probe") {
-      nvrState.busy.add(id);
-      renderNvrList();
-      try {
-        const res = await request(`/api/nvrs/${id}/probe`, { method: "POST" });
-        showToast(res.status === "online" ? "NVR trực tuyến" : "Không kết nối được NVR", res.status !== "online");
-      } catch (err) {
-        showToast("Lỗi kiểm tra: " + err.message, true);
-      } finally {
-        nvrState.busy.delete(id);
-        await loadNvrs();
-      }
-    } else if (act === "discover") {
-      await runDiscovery(id);
-    } else if (act === "edit") {
-      openNvrForm(nvrState.nvrs.find((n) => n.id === id));
-    } else if (act === "del-nvr") {
-      const nvr = nvrState.nvrs.find((n) => n.id === id);
-      const n = nvr ? nvr.camera_count : 0;
-      if (!confirm(`Xóa NVR "${nvr ? nvr.name : ""}"${n ? ` và ${n} camera của nó` : ""}?`)) return;
-      try {
-        await request(`/api/nvrs/${id}`, { method: "DELETE" });
-        showToast("Đã xóa NVR");
-        await Promise.all([loadNvrs(), loadCameras()]);
-      } catch (err) {
-        showToast("Lỗi: " + err.message, true);
-      }
-    } else if (act === "del-cam") {
-      if (!confirm(`Xóa camera "${target.dataset.name}"?`)) return;
-      try {
-        await request(`/api/cameras/${id}`, { method: "DELETE" });
-        showToast("Đã xóa camera");
-        await Promise.all([loadNvrs(), loadCameras()]);
-      } catch (err) {
-        showToast("Lỗi: " + err.message, true);
-      }
-    } else if (act === "edit-cam") {
-      const cam = nvrState.cameras.find((c) => c.id === id);
-      if (!cam) return;
-      const name = prompt("Tên camera:", cam.name);
-      if (name === null) return;
-      const location = prompt("Vị trí:", cam.location);
-      if (location === null) return;
-      try {
-        await request(`/api/cameras/${id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: name.trim(), location: location.trim() }),
-        });
-        showToast("Đã cập nhật camera");
-        await Promise.all([loadNvrs(), loadCameras()]);
-      } catch (err) {
-        showToast("Lỗi: " + err.message, true);
-      }
-    } else if (act === "toggle-cam") {
-      const turnOn = target.dataset.on !== "1";
-      try {
-        await request(`/api/cameras/${id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled: turnOn }),
-        });
-        showToast(turnOn ? "Đã bật AI cho camera" : "Đã tắt AI cho camera");
-        await loadNvrs();
-      } catch (err) {
-        showToast("Lỗi: " + err.message, true);
-      }
-    }
-  });
-
-if (elements.nvrForm)
-  elements.nvrForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const data = Object.fromEntries(new FormData(elements.nvrForm).entries());
-    const id = data.id;
-    delete data.id;
-    data.http_port = Number(data.http_port);
-    data.tcp_port = Number(data.tcp_port);
-    data.rtsp_port = Number(data.rtsp_port);
-    // Sửa mà bỏ trống mật khẩu = giữ nguyên mật khẩu cũ.
-    if (id && !data.password) delete data.password;
-
-    try {
-      await request(id ? `/api/nvrs/${id}` : "/api/nvrs", {
-        method: id ? "PUT" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      showToast(id ? "Đã cập nhật NVR" : "Thêm NVR thành công!");
-      elements.nvrFormModal.close();
-      loadNvrs();
-    } catch (err) {
-      showToast("Lỗi: " + err.message, true);
-    }
-  });
-
-// ---- Modal dò kênh ----
-const discoveryList = document.querySelector("#discovery-list");
-if (discoveryList)
-  discoveryList.addEventListener("change", (e) => {
-    const ch = Number(e.target.dataset.ch);
-    if (!ch) return;
-    e.target.checked ? nvrState.discovery.selected.add(ch) : nvrState.discovery.selected.delete(ch);
-    updateDiscoveryFooter();
-  });
-
-const selectAllEl = document.querySelector("#discovery-select-all");
-if (selectAllEl)
-  selectAllEl.addEventListener("change", (e) => {
-    const rows = visibleDiscoveryRows();
-    nvrState.discovery.selected = e.target.checked ? new Set(rows.map((c) => c.channel)) : new Set();
-    // Đổi trạng thái ô tích tại chỗ, không vẽ lại để giữ vị trí cuộn.
-    document
-      .querySelectorAll("#discovery-list input[type=checkbox]")
-      .forEach((box) => {
-        box.checked = nvrState.discovery.selected.has(Number(box.dataset.ch));
-      });
-    updateDiscoveryFooter();
-  });
-
-const onlyOnlineEl = document.querySelector("#discovery-only-online");
-if (onlyOnlineEl)
-  onlyOnlineEl.addEventListener("change", () => {
-    nvrState.discovery.selected.clear();
-    renderDiscovery();
-  });
-
-const importBtnEl = document.querySelector("#discovery-import-btn");
-if (importBtnEl)
-  importBtnEl.addEventListener("click", async () => {
-    const { nvrId, channels, selected } = nvrState.discovery;
-    if (!nvrId || selected.size === 0) return;
-    const picked = channels.filter((c) => selected.has(c.channel));
-
-    // Mỗi camera chạy một worker AI trên GPU. Thêm quá nhiều cùng lúc sẽ
-    // làm nghẽn máy, nên cảnh báo trước khi nhận.
-    const dead = picked.filter((c) => c.status !== "online");
-    const warnings = [];
-    if (dead.length)
-      warnings.push(`${dead.length} kênh KHÔNG có tín hiệu (kênh ${dead.map((c) => c.channel).join(", ")})`);
-    if (nvrState.cameras.length + picked.length > 16)
-      warnings.push(
-        `Tổng sẽ là ${nvrState.cameras.length + picked.length} camera — mỗi camera chạy một worker AI trên GPU, quá nhiều sẽ gây nghẽn`
-      );
-    if (warnings.length && !confirm(`Lưu ý:\n\n• ${warnings.join("\n• ")}\n\nVẫn tiếp tục thêm ${picked.length} camera?`))
-      return;
-
-    importBtnEl.disabled = true;
-    importBtnEl.textContent = `Đang thêm ${picked.length} camera…`;
-    try {
-      const res = await request(`/api/nvrs/${nvrId}/import`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          channels: picked.map((c) => ({ channel: c.channel, name: c.name || "" })),
-          quality: document.querySelector("#discovery-quality").value,
-        }),
-      });
-      const failed = (res.skipped || []).length;
-      showToast(
-        `Đã thêm ${res.created_count} camera${failed ? `, bỏ qua ${failed} kênh` : ""}`,
-        failed > 0
-      );
-      document.querySelector("#discovery-modal").close();
-      nvrState.expanded.add(nvrId);
-      await Promise.all([loadNvrs(), loadCameras()]);
-    } catch (err) {
-      showToast("Lỗi thêm camera: " + err.message, true);
-    } finally {
-      importBtnEl.disabled = false;
-      importBtnEl.textContent = "Thêm camera";
-    }
-  });
 
 if (elements.scanNvrChannelsBtn)
   elements.scanNvrChannelsBtn.addEventListener("click", async () => {
@@ -1193,8 +755,23 @@ if (elements.scanNvrChannelsBtn)
     }
   });
 
-// Load NVRs initially
-loadNvrs();
+/** Chỉ đổ danh sách NVR vào ô chọn của form thêm camera.
+ *  Toàn bộ phần quản lý NVR đã chuyển sang trang riêng /nvr (nvr.js). */
+async function loadNvrOptions() {
+  if (!elements.cameraNvrSelect) return;
+  try {
+    const nvrs = await request("/api/nvrs");
+    const previous = elements.cameraNvrSelect.value;
+    elements.cameraNvrSelect.innerHTML =
+      '<option value="">Chọn NVR...</option>' +
+      nvrs.map((n) => `<option value="${n.id}">${escapeHtml(n.name)}</option>`).join("");
+    elements.cameraNvrSelect.value = previous;
+  } catch (err) {
+    console.error("Không tải được danh sách NVR", err);
+  }
+}
+
+loadNvrOptions();
 
 elements.cameraForm.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1269,6 +846,8 @@ elements.camerasContainer.addEventListener("click", async (e) => {
     const frame = document.querySelector(`#frame-${reloadBtn.dataset.id}`);
     if (frame) {
       frame.src = "about:blank";
+      // Giữ cờ mounted để syncLiveStreams không coi đây là ô đã gỡ rồi gắn đè.
+      frame.dataset.mounted = "1";
       setTimeout(() => { frame.src = `${reloadBtn.dataset.url}&reload=${Date.now()}`; }, 120);
     }
   }
@@ -1291,7 +870,22 @@ observer.observe(document.querySelector("#events"));
 updateClock();
 window.setInterval(updateClock, 1000);
 Promise.all([loadCameras(), refreshAll()]).catch((error) => showToast(error.message, true));
-state.pollTimer = window.setInterval(() => refreshAll(), 5000);
+// setInterval bắn theo đồng hồ, KHÔNG chờ vòng trước xong. Mỗi vòng pollQueue
+// là 21 yêu cầu (một cho mỗi camera), nên khi máy bận các vòng chồng lên nhau
+// và trang tự bóp nghẹt mình: đo được ~32 yêu cầu/giây, đủ làm nghẽn khâu
+// chuyển tiếp cổng của Docker khiến tài nguyên trình phát video không tới nơi.
+// Chạy nối tiếp — xong vòng này mới hẹn vòng sau — và ngưng khi trang bị ẩn.
+function schedulePoll(fn, delayMs) {
+  const tick = async () => {
+    if (!document.hidden) {
+      try { await fn(); } catch (error) { /* vòng sau thử lại */ }
+    }
+    window.setTimeout(tick, delayMs);
+  };
+  window.setTimeout(tick, delayMs);
+}
+
+schedulePoll(refreshAll, 5000);
 
 async function pollQueue() {
   if (!state.cameras || state.cameras.length === 0) {
@@ -1385,7 +979,7 @@ async function pollQueue() {
   } catch (e) {
   }
 }
-window.setInterval(pollQueue, 1000);
+schedulePoll(pollQueue, 1000);
 
 async function pollUnrecognized() {
   if (!state.cameras || state.cameras.length === 0) {
@@ -1467,7 +1061,7 @@ async function pollUnrecognized() {
   } catch (e) {
   }
 }
-window.setInterval(pollUnrecognized, 2000);
+schedulePoll(pollUnrecognized, 2000);
 
 // --- Lightbox / Zoom Logic ---
 const lightbox = document.getElementById("lightbox");

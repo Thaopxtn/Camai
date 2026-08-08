@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#07111f" />
+    <meta name="description" content="CamAI - quản lý đầu ghi NVR và camera" />
+    <title>CamAI · Quản lý NVR &amp; Camera</title>
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <aside class="sidebar" aria-label="Điều hướng chính">
+      <a class="brand" href="/" aria-label="CamAI - Trang chính">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" role="img">
+            <path d="M8 12.5h6l2.2-3h7.6l2.2 3h6a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-12a4 4 0 0 1 4-4Z" />
+            <circle cx="20" cy="22" r="7" />
+            <circle cx="20" cy="22" r="3" />
+          </svg>
+        </span>
+        <span class="brand-copy"><strong>CamAI</strong><small>Vision Control</small></span>
+      </a>
+
+      <nav class="nav-list">
+        <a class="nav-item" href="/">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h8A2.5 2.5 0 0 1 17 6.5v1.7l3.2-1.9a.55.55 0 0 1 .8.48v10.44a.55.55 0 0 1-.8.48L17 15.8v1.7a2.5 2.5 0 0 1-2.5 2.5h-8A2.5 2.5 0 0 1 4 17.5v-11Z" /></svg>
+          <span>Trực tiếp</span>
+        </a>
+        <a class="nav-item" href="/wall">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h8v7H3V4Zm10 0h8v4h-8V4ZM3 13h8v7H3v-7Zm10-3h8v10h-8V10Z" /></svg>
+          <span>Tường video</span>
+        </a>
+        <a class="nav-item active" href="/nvr">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm2 3v1h2V7H6Zm-2 6h16a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1Zm2 3v1h2v-1H6Z" /></svg>
+          <span>Quản lý NVR</span>
+        </a>
+        <a class="nav-item" href="/#events">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2.5 4a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3ZM6 17h12l-3.6-4.5-2.8 3.2-1.8-2.1L6 17Z" /></svg>
+          <span>Sự kiện</span>
+        </a>
+        <a class="nav-item" href="/api/docs" target="_blank" rel="noreferrer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm8 2.5V8h3.5L14 4.5ZM8 12v2h8v-2H8Zm0 4v2h6v-2H8Z" /></svg>
+          <span>API</span>
+        </a>
+      </nav>
+    </aside>
+
+    <main class="main-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">HẠ TẦNG GIÁM SÁT</p>
+          <h1>Quản lý NVR &amp; Camera</h1>
+        </div>
+        <div class="top-actions">
+          <div class="clock-block">
+            <strong id="current-time">--:--:--</strong>
+            <span id="current-date">--/--/----</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="content">
+        <p style="margin: 0 0 16px; color: var(--muted); font-size: 13px;">
+          Bấm vào một đầu ghi để xem camera của nó. Dùng <strong>Dò kênh</strong> để thêm nhiều camera cùng lúc,
+          hoặc tích chọn nhiều camera để thao tác hàng loạt.
+        </p>
+
+        <div id="nvr-stats" class="nvr-stats"></div>
+
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px;">
+          <button type="button" class="secondary-button" id="open-map-btn">Bản đồ</button>
+          <button type="button" class="secondary-button" id="refresh-nvr-btn">Làm mới</button>
+          <button type="button" class="primary-button" id="add-nvr-btn">Thêm NVR</button>
+        </div>
+
+        <div class="bulk-bar" id="nvr-bulk-bar" hidden>
+          <strong id="nvr-bulk-count">Đã chọn 0 camera</strong>
+          <div class="bulk-actions">
+            <button type="button" data-bulk="enable">Bật AI</button>
+            <button type="button" data-bulk="disable">Tắt AI</button>
+            <button type="button" data-bulk="location">Đổi vị trí</button>
+            <button type="button" class="danger" data-bulk="delete">Xóa</button>
+            <button type="button" data-bulk="clear">Bỏ chọn</button>
+          </div>
+        </div>
+
+        <!-- Cả trang cuộn, KHÔNG giới hạn chiều cao danh sách. Ràng buộc
+             max-height trong hộp thoại cũ chính là chỗ đẻ ra lỗi không bấm
+             được các dòng dưới. -->
+        <div id="nvr-list" class="nvr-list"></div>
+      </section>
+    </main>
+
+    <dialog id="nvr-form-modal" class="modal">
+      <form method="dialog" id="nvr-form">
+        <h3 id="nvr-form-title">Thêm NVR Mới</h3>
+        <input type="hidden" name="id" id="nvr-form-id">
+        <label>Tên NVR: <input type="text" name="name" required placeholder="VD: Đầu ghi cổng chính"></label>
+        <label>Hãng (vendor):
+          <select name="vendor" required>
+            <option value="dahua">Dahua</option>
+            <option value="hikvision">Hikvision</option>
+            <option value="kbvision">KBVision</option>
+            <option value="vantech">Vantech</option>
+          </select>
+        </label>
+        <label>Địa chỉ IP / Tên miền (Host): <input type="text" name="host" required placeholder="VD: 192.168.1.10 hoặc abc.smartddns.tv"></label>
+        <div style="display: flex; gap: 8px;">
+          <label style="flex: 1;">HTTP Port: <input type="number" name="http_port" value="80" required></label>
+          <label style="flex: 1;">TCP Port: <input type="number" name="tcp_port" value="37777" required></label>
+          <label style="flex: 1;">RTSP Port: <input type="number" name="rtsp_port" value="554" required></label>
+        </div>
+        <div style="display: flex; gap: 8px;">
+          <label style="flex: 1;">Tài khoản: <input type="text" name="username" required></label>
+          <label style="flex: 1;">
+            <span id="nvr-password-label">Mật khẩu:</span>
+            <input type="password" name="password" id="nvr-form-password" required>
+          </label>
+        </div>
+        <div class="modal-actions" style="margin-top: 16px;">
+          <button type="button" class="secondary-button" onclick="document.getElementById('nvr-form-modal').close()">Hủy</button>
+          <button type="submit" class="primary-button" id="nvr-form-submit">Lưu NVR</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="camera-edit-modal" class="modal">
+      <form method="dialog" id="camera-edit-form">
+        <h3 id="camera-edit-title">Sửa camera</h3>
+        <input type="hidden" name="id" id="camera-edit-id">
+        <label>Tên camera: <input type="text" name="name" required maxlength="100"></label>
+        <label>Vị trí: <input type="text" name="location" required maxlength="200" placeholder="VD: Ngã tư Trung Hoà, hướng Bắc"></label>
+        <label>
+          Toạ độ trên bản đồ:
+          <input type="text" name="coordinates" placeholder="21.02780, 105.83420 — hoặc dán link Google Maps">
+          <small style="color: var(--muted); font-size: 11px;">
+            Mở Google Maps, nhấn giữ vào điểm cần ghim rồi sao chép toạ độ. Bỏ trống nếu chưa khảo sát.
+          </small>
+          <small id="camera-edit-coord-error" hidden style="color: var(--danger); font-size: 11px;">
+            Không đọc được toạ độ. Nhập dạng <strong>vĩ độ, kinh độ</strong> — ví dụ 21.02780, 105.83420.
+          </small>
+        </label>
+        <div class="modal-actions" style="margin-top: 16px;">
+          <button type="button" class="secondary-button" onclick="document.getElementById('camera-edit-modal').close()">Hủy</button>
+          <button type="submit" class="primary-button">Lưu camera</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="map-modal" class="modal map-modal">
+      <div class="map-head">
+        <div>
+          <h3 id="map-title" style="margin: 0;">Bản đồ camera</h3>
+          <p id="map-subtitle" style="margin: 4px 0 0; color: var(--muted); font-size: 12px;"></p>
+        </div>
+        <div class="map-head-actions">
+          <a id="map-open-link" class="secondary-button" target="_blank" rel="noreferrer noopener" hidden>Mở Google Maps</a>
+          <button type="button" class="close-btn" onclick="document.getElementById('map-modal').close()">✕</button>
+        </div>
+      </div>
+
+      <div class="map-body">
+        <aside class="map-side">
+          <p class="map-count" id="map-count"></p>
+          <div id="map-camera-list" class="map-camera-list"></div>
+        </aside>
+        <div class="map-stage">
+          <iframe
+            id="map-frame"
+            title="Vị trí camera trên Google Maps"
+            loading="lazy"
+            referrerpolicy="no-referrer-when-downgrade"
+            hidden></iframe>
+          <div id="map-empty" class="map-empty">
+            <strong>Chưa camera nào có toạ độ.</strong>
+            <span>Bấm <b>Sửa</b> ở một camera rồi dán toạ độ lấy từ Google Maps để ghim nó lên đây.</span>
+          </div>
+        </div>
+      </div>
+      <p class="map-note">
+        Khung nhúng Google Maps không cần khoá API nên chỉ ghim được một điểm mỗi lần — chọn camera ở cột trái để chuyển.
+      </p>
+    </dialog>
+
+    <dialog id="discovery-modal" class="modal" style="width: 820px; max-width: 94vw;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+        <h3 style="margin: 0;" id="discovery-title">Chọn kênh để thêm</h3>
+        <button type="button" class="close-btn" onclick="document.getElementById('discovery-modal').close()">✕</button>
+      </div>
+      <p style="margin: 0 0 12px; color: var(--muted); font-size: 12px;">
+        Kênh <span class="chan-status online">Có tín hiệu</span> là kênh đang có hình. Kênh đã thêm rồi sẽ không hiện ở đây.
+      </p>
+
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px;">
+        <label style="display: flex; align-items: center; gap: 6px; margin: 0;">
+          <input type="checkbox" id="discovery-select-all" style="width: auto;">
+          <span style="font-size: 12px;">Chọn tất cả</span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; margin: 0;">
+          <input type="checkbox" id="discovery-only-online" checked style="width: auto;">
+          <span style="font-size: 12px;">Chỉ kênh có tín hiệu</span>
+        </label>
+        <label style="display: flex; align-items: center; gap: 6px; margin: 0 0 0 auto;">
+          <span style="font-size: 12px;">Luồng:</span>
+          <select id="discovery-quality" style="width: auto; padding: 4px 8px;">
+            <option value="high">Luồng chính (nét, cho AI)</option>
+            <option value="sub">Luồng phụ (nhẹ băng thông)</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="discovery-probing" style="display: none; margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; background: rgba(59,130,246,.12); border: 1px solid rgba(59,130,246,.3); font-size: 12px; color: #93c5fd;">
+        Đang dò tín hiệu từng kênh qua RTSP… trạng thái sẽ tự cập nhật.
+      </div>
+
+      <div id="discovery-list" style="max-height: 46vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px;"></div>
+
+      <div class="modal-actions" style="margin-top: 14px; align-items: center;">
+        <span id="discovery-count" style="margin-right: auto; font-size: 12px; color: var(--muted);">0 đang chọn</span>
+        <button type="button" class="secondary-button" onclick="document.getElementById('discovery-modal').close()">Hủy</button>
+        <button type="button" class="primary-button" id="discovery-import-btn" disabled>Thêm camera</button>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="/nvr.js"></script>
+  </body>
+</html>

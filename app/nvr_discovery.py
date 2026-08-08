@@ -178,6 +178,18 @@ async def _describe_channel(
             writer.close()
 
 
+async def check_nvr_credentials(
+    nvr: NvrRecord, channel: int = 1, *, timeout: float = 6.0
+) -> str:
+    """Kiểm tra đầu ghi bằng RTSP DESCRIBE THẬT, không chỉ mở cổng TCP.
+
+    Mở được cổng RTSP chưa chứng minh gì: đầu ghi vẫn nghe cổng khi mật khẩu
+    sai, khi kênh đã bị xoá, hay khi hết slot kết nối. Trả về "online",
+    "unauthorized" (sai tài khoản/mật khẩu), "offline" hoặc "unknown".
+    """
+    return await _describe_channel(nvr, channel, timeout)
+
+
 async def probe_channels_rtsp(
     nvr: NvrRecord,
     channels: list[int],

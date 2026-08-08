@@ -34,6 +34,12 @@ class CameraRecord:
     stream_key: str | None = None
     # Bật/tắt AI cho riêng camera này; lưu vào DB nên giữ được sau khi khởi động lại.
     enabled: int = 1
+    # "high" = luồng chính, "sub" = luồng phụ. PHẢI lưu lại: khi dựng lại URL
+    # RTSP lúc sửa chữa mà không biết luồng nào thì camera bị đổi độ nét ngầm.
+    quality: str = "high"
+    # Toạ độ để ghim lên bản đồ. Để trống khi chưa khảo sát vị trí thật.
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +143,9 @@ class EventDatabase:
                 "channel INTEGER",
                 "stream_key TEXT",
                 "enabled INTEGER NOT NULL DEFAULT 1",
+                "quality TEXT NOT NULL DEFAULT 'high'",
+                "latitude REAL",
+                "longitude REAL",
             ]:
                 try:
                     connection.execute(f"ALTER TABLE cameras ADD COLUMN {col}")
@@ -291,8 +300,12 @@ class EventDatabase:
         with self._lock, self._connection() as connection:
             connection.execute(
                 """
-                INSERT INTO cameras (id, name, location, rtsp_url, nvr_id, channel, stream_key, enabled)
-                VALUES (:id, :name, :location, :rtsp_url, :nvr_id, :channel, :stream_key, :enabled)
+                INSERT INTO cameras
+                    (id, name, location, rtsp_url, nvr_id, channel, stream_key,
+                     enabled, quality, latitude, longitude)
+                VALUES
+                    (:id, :name, :location, :rtsp_url, :nvr_id, :channel, :stream_key,
+                     :enabled, :quality, :latitude, :longitude)
                 """,
                 values
             )
@@ -366,7 +379,10 @@ class EventDatabase:
             )
 
     def update_camera(self, camera_id: str, changes: dict[str, Any]) -> None:
-        allowed = {"name", "location", "rtsp_url", "channel", "stream_key", "enabled"}
+        allowed = {
+            "name", "location", "rtsp_url", "channel", "stream_key", "enabled",
+            "quality", "latitude", "longitude",
+        }
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:
             return

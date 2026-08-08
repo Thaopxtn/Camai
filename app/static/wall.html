@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#04090f" />
+    <meta name="description" content="CamAI - tường video phòng trực, theo dõi nhiều camera trên màn hình lớn" />
+    <title>CamAI · Tường video</title>
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/wall.css" />
+  </head>
+  <body>
+    <div class="wall">
+      <header class="rail">
+        <a class="rail-brand" href="/" title="Về trang điều khiển">
+          <span class="rail-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" role="img">
+              <path d="M8 12.5h6l2.2-3h7.6l2.2 3h6a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-12a4 4 0 0 1 4-4Z" />
+              <circle cx="20" cy="22" r="7" />
+              <circle cx="20" cy="22" r="3" />
+            </svg>
+          </span>
+          <span class="rail-title"><strong>CamAI</strong><small>Tường video</small></span>
+        </a>
+
+        <div class="rail-readouts">
+          <div class="readout is-clock">
+            <span>Giờ hệ thống</span>
+            <strong id="clock">--:--:--</strong>
+          </div>
+          <div class="readout">
+            <span>Ngày</span>
+            <strong id="today-date">--/--/----</strong>
+          </div>
+          <div class="rail-live">
+            <span class="readout-dot" id="link-dot" aria-hidden="true"></span>
+            <div class="readout">
+              <span>Camera trực tuyến</span>
+              <strong id="online-count">--<span class="unit" id="online-total"></span></strong>
+            </div>
+          </div>
+          <div class="readout">
+            <span>Xe đang bám</span>
+            <strong id="tracked-count">--</strong>
+          </div>
+          <div class="readout">
+            <span>Biển đọc được hôm nay</span>
+            <strong id="today-count">--</strong>
+          </div>
+        </div>
+
+        <div class="rail-controls">
+          <div class="layout-group" role="group" aria-label="Bố cục hiển thị" id="layout-group"></div>
+
+          <button class="rail-button" id="rotate-button" type="button" aria-pressed="false" title="Tự chuyển trang (phím cách)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.1 7A8 8 0 1 0 20 14h-2.1a6 6 0 1 1-.35-4H14v2h7V5h-2v2Z" /></svg>
+            <span id="rotate-label">Xoay trang</span>
+          </button>
+
+          <button class="rail-button" id="ticker-button" type="button" aria-pressed="true" title="Dải biển số mới nhận (T)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v4H3V6Zm0 8h11v4H3v-4Zm13 0h5v4h-5v-4Z" /></svg>
+            <span>Biển số</span>
+          </button>
+
+          <button class="rail-button" id="fullscreen-button" type="button" title="Toàn màn hình (F)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4V4Zm10 0h6v6h-2V6h-4V4ZM4 14h2v4h4v2H4v-6Zm14 0h2v6h-6v-2h4v-4Z" /></svg>
+          </button>
+
+          <button class="rail-button" id="help-button" type="button" title="Phím tắt (?)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm.1 15.5a1.3 1.3 0 1 1 0-2.6 1.3 1.3 0 0 1 0 2.6Zm1.7-5.4c-.7.5-.9.8-.9 1.4v.3h-1.9v-.4c0-1.2.4-1.9 1.4-2.6.7-.5.9-.8.9-1.3 0-.6-.5-1-1.2-1-.8 0-1.3.4-1.4 1.2H8.8c.1-1.7 1.4-2.8 3.3-2.8 1.9 0 3.2 1 3.2 2.6 0 1-.4 1.7-1.5 2.6Z" /></svg>
+          </button>
+
+          <div class="pager">
+            <span class="pager-count" id="pager-count">Trang --/--</span>
+            <div class="pager-dots" id="pager-dots" role="tablist" aria-label="Trang camera"></div>
+          </div>
+        </div>
+      </header>
+
+      <div class="rail-progress" id="rail-progress" aria-hidden="true"></div>
+
+      <main class="stage" id="stage" aria-label="Tường camera trực tiếp"></main>
+
+      <footer class="ticker" id="ticker">
+        <div class="ticker-label">
+          <strong>Vừa nhận diện</strong>
+          <small id="ticker-total">-- lượt hôm nay</small>
+        </div>
+        <div class="ticker-strip" id="ticker-strip">
+          <p class="ticker-empty">Đang chờ dữ liệu…</p>
+        </div>
+      </footer>
+    </div>
+
+    <div class="shortcuts" id="shortcuts" hidden>
+      <div class="shortcuts-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+        <h2 id="shortcuts-title">Phím tắt</h2>
+        <p>Bấm bất kỳ đâu hoặc <kbd>Esc</kbd> để đóng.</p>
+        <dl class="shortcuts-list">
+          <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Chuyển trang camera</dd></div>
+          <div><dt><kbd>Space</kbd></dt><dd>Bật/tắt tự xoay trang</dd></div>
+          <div><dt><kbd>L</kbd></dt><dd>Đổi bố cục kế tiếp</dd></div>
+          <div><dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Đưa camera thứ n lên ô ưu tiên</dd></div>
+          <div><dt><kbd>F</kbd></dt><dd>Toàn màn hình</dd></div>
+          <div><dt><kbd>T</kbd></dt><dd>Ẩn/hiện dải biển số</dd></div>
+          <div><dt>Nhấp vào ô</dt><dd>Chọn làm camera ưu tiên</dd></div>
+        </dl>
+      </div>
+    </div>
+
+    <script src="/wall.js"></script>
+  </body>
+</html>

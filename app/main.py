@@ -27,6 +27,7 @@ from .worker import EventProcessor, RecognitionWorker, LATEST_TRACKING_DATA
 from .vehicle import UltralyticsVehicleDetector
 from .inference_server import RemoteLprEngine, RemoteVehicleDetector
 from .schemas import (
+    CameraBulkAction,
     CameraCreate,
     CameraUpdate,
     camera_to_public,
@@ -37,6 +38,7 @@ from .schemas import (
     NvrUpdate,
 )
 from .nvr_discovery import (
+    check_nvr_credentials,
     discover_channels,
     probe_channels_rtsp,
     probe_nvr_cameras,
@@ -116,6 +118,9 @@ processor = EventProcessor(settings, database, engine)
 workers: dict[str, RecognitionWorker] = {}
 ffmpeg_processes: dict[str, subprocess.Popen] = {}
 STATIC_DIR = Path(__file__).parent / "static"
+# Lý do đọc được của lần chẩn đoán gần nhất từng đầu ghi. Chỉ giữ trong bộ nhớ:
+# đây là thông tin của phiên chạy hiện tại, khởi động lại thì kiểm tra lại.
+NVR_STATUS_DETAIL: dict[str, str] = {}
 
 
 async def register_camera_to_go2rtc(camera_id: str, rtsp_url: str) -> None:
@@ -210,24 +215,20 @@ async def health_monitor_loop():
 
 
 async def nvr_status_loop() -> None:
-    """Cập nhật trạng thái online/offline của từng NVR mỗi 60 giây."""
+    """Chẩn đoán từng đầu ghi mỗi 60 giây."""
     while True:
-        for nvr in database.list_nvrs():
+        # to_thread: truy vấn SQLite là mã ĐỒNG BỘ, gọi thẳng trên vòng lặp thì
+        # chặn mọi yêu cầu HTTP khác. Đo được nó giữ vòng lặp 0,4-0,6s khi cơ sở
+        # dữ liệu đang bị ghi song song (WAL) — lần ghi trạng thái bên dưới đã
+        # dùng to_thread từ trước, chỉ lần đọc này bị bỏ sót.
+        for nvr in await asyncio.to_thread(database.list_nvrs):
             try:
-                _, writer = await asyncio.wait_for(
-                    asyncio.open_connection(nvr["host"], nvr["rtsp_port"]),
-                    timeout=4.0,
-                )
-                status = "online"
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
+                status, detail = await _diagnose_nvr(NvrRecord(**nvr))
             except asyncio.CancelledError:
                 raise
             except Exception:
-                status = "offline"
+                status, detail = "offline", "Không kiểm tra được đầu ghi."
+            NVR_STATUS_DETAIL[nvr["id"]] = detail
             if status != nvr.get("status"):
                 await asyncio.to_thread(
                     database.update_nvr_status, nvr["id"], status
@@ -235,13 +236,15 @@ async def nvr_status_loop() -> None:
         await asyncio.sleep(60)
 
 
-async def cleanup_orphan_go2rtc_streams() -> None:
+async def cleanup_orphan_go2rtc_streams() -> int:
     """Xóa các stream go2rtc không còn camera nào tham chiếu.
 
     go2rtc lưu cấu hình stream bền vững; camera xóa đi mà stream còn lại sẽ
     retry kết nối NVR mỗi ~10s vĩnh viễn, chiếm slot kết nối của đầu ghi.
     """
-    cameras = database.list_cameras()
+    # Cùng lý do như nvr_status_loop: đọc SQLite là mã đồng bộ, không để nó giữ
+    # vòng lặp sự kiện.
+    cameras = await asyncio.to_thread(database.list_cameras)
     valid_names = {cam["id"] for cam in cameras} | {
         cam["stream_key"] for cam in cameras if cam.get("stream_key")
     }
@@ -253,35 +256,47 @@ async def cleanup_orphan_go2rtc_streams() -> None:
             existing = set(response.json() or {})
     except Exception:
         LOGGER.warning("Skipping go2rtc orphan cleanup: streams API unavailable")
-        return
+        return 0
+    removed = 0
     for name in existing - valid_names:
         try:
             await remove_go2rtc_stream(name)
+            removed += 1
             LOGGER.info("Removed orphan go2rtc stream %s", name)
         except Exception:
             LOGGER.warning("Failed to remove orphan go2rtc stream %s", name)
+    return removed
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await cleanup_orphan_go2rtc_streams()
     cameras = [
         CameraRecord(**camera)
-        for camera in database.list_cameras()
+        # to_thread: quét toàn bảng, chạy TRƯỚC khi ứng dụng phục vụ được gì.
+        for camera in await asyncio.to_thread(database.list_cameras)
     ]
+    # THỨ TỰ TẠO TÁC VỤ LÀ THỨ TỰ ĐƯỢC CHẠY, nên đưa camera lên trước mọi việc
+    # khác: đo được nếu xếp dọn dẹp trước thì camera phải chờ 0,74-0,93s, vì lần
+    # dựng httpx.AsyncClient đầu tiên là mã đồng bộ và giữ vòng lặp.
     initializer_task = asyncio.create_task(
         initialize_camera_workers(cameras),
         name="camera-worker-initializer",
     )
     monitor_task = asyncio.create_task(health_monitor_loop())
     nvr_task = asyncio.create_task(nvr_status_loop())
+    # KHÔNG await: dọn luồng mồ côi là một yêu cầu HTTP tới go2rtc, riêng phần
+    # chờ kết nối đã tới 4 giây. Đây là việc dọn dẹp, không phải điều kiện để
+    # chạy, nên cho xuống cuối hàng và chạy nền.
+    cleanup_task = asyncio.create_task(cleanup_orphan_go2rtc_streams())
     try:
         yield
     finally:
+        cleanup_task.cancel()
         initializer_task.cancel()
         monitor_task.cancel()
         nvr_task.cancel()
         await asyncio.gather(
+            cleanup_task,
             initializer_task,
             monitor_task,
             nvr_task,
@@ -322,13 +337,17 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(SecurityHeadersMiddleware)
 
 
-def _camera_id_is_registered(camera_id: str | None) -> bool:
+async def _camera_id_is_registered(camera_id: str | None) -> bool:
+    """Kiểm tra một camera có tồn tại không, cho các handler bất đồng bộ.
+
+    Hai điểm sửa so với bản cũ: dùng get_camera (tra theo khoá chính) thay vì
+    quét CẢ BẢNG rồi so từng dòng, và đẩy sang luồng khác vì SQLite là mã đồng
+    bộ — đây là đường chạy mỗi lần mở trình phát, không được giữ vòng lặp.
+    """
     if not camera_id:
         return False
-    return any(
-        camera["id"] == camera_id
-        for camera in database.list_cameras()
-    )
+    camera = await asyncio.to_thread(database.get_camera, camera_id)
+    return camera is not None
 
 
 GO2RTC_PLAYER_ASSETS = frozenset({
@@ -345,7 +364,7 @@ async def go2rtc_http_proxy(path: str, request: Request) -> Response:
         raise HTTPException(status_code=404, detail="Not found")
     if (
         path == "stream.html"
-        and not _camera_id_is_registered(request.query_params.get("src"))
+        and not await _camera_id_is_registered(request.query_params.get("src"))
     ):
         raise HTTPException(status_code=404, detail="Camera not found")
 
@@ -382,7 +401,7 @@ async def go2rtc_http_proxy(path: str, request: Request) -> Response:
 @app.websocket("/go2rtc/api/ws")
 async def go2rtc_websocket_proxy(client_socket: WebSocket) -> None:
     """Relay go2rtc signaling/media WebSockets without exposing its API port."""
-    if not _camera_id_is_registered(client_socket.query_params.get("src")):
+    if not await _camera_id_is_registered(client_socket.query_params.get("src")):
         await client_socket.close(code=1008, reason="Camera not found")
         return
 
@@ -480,6 +499,62 @@ def get_cameras() -> dict:
         "items": [camera_to_public(camera) for camera in database.list_cameras()]
     }
 
+def _subtype_of(quality: str | None) -> int:
+    """subtype 0 = luồng chính (nét, cho AI đọc biển), 1 = luồng phụ."""
+    return 1 if quality == "sub" else 0
+
+
+def _nvr_cameras(nvr_id: str) -> list[dict]:
+    return [cam for cam in database.list_cameras() if cam.get("nvr_id") == nvr_id]
+
+
+async def repair_nvr_streams(nvr: NvrRecord) -> dict:
+    """Dựng lại toàn bộ luồng của một đầu ghi theo thông tin đăng nhập HIỆN TẠI.
+
+    Vì sao cần: URL RTSP kèm tài khoản/mật khẩu được nhúng thẳng vào cấu hình
+    go2rtc lúc thêm camera. Đổi mật khẩu hay đổi cổng đầu ghi chỉ ghi vào cơ sở
+    dữ liệu, còn go2rtc vẫn giữ URL cũ — mọi camera của đầu ghi đó chết lặng
+    cho tới khi xoá đi thêm lại từng cái. Hàm này ghi đè lại đúng URL, dọn
+    luồng mồ côi và bật lại worker đã chết.
+    """
+    cameras = _nvr_cameras(nvr.id)
+    report = {
+        "streams_reregistered": 0,
+        "workers_restarted": 0,
+        "orphans_removed": 0,
+        "failures": [],
+    }
+
+    for cam in cameras:
+        channel = cam.get("channel")
+        stream_key = cam.get("stream_key")
+        if not channel or not stream_key:
+            continue
+        try:
+            source = nvr_live_source(nvr, int(channel), subtype=_subtype_of(cam.get("quality")))
+            await register_go2rtc_stream(stream_key, source)
+            # Luồng thứ hai mang TÊN camera, trỏ ngược vào go2rtc — worker đọc
+            # qua tên này nên thiếu nó là camera không lên dù kênh vẫn tốt.
+            await register_go2rtc_stream(cam["id"], cam["rtsp_url"])
+            report["streams_reregistered"] += 1
+        except Exception as exc:
+            report["failures"].append(
+                {"camera": cam.get("name", cam["id"]), "reason": f"{type(exc).__name__}: {exc}"}
+            )
+            continue
+
+        worker = workers.get(cam["id"])
+        if worker is None or not worker.status().get("running"):
+            if worker is not None:
+                await asyncio.to_thread(worker.stop)
+                workers.pop(cam["id"], None)
+            if await initialize_camera_worker(CameraRecord(**cam)) is not None:
+                report["workers_restarted"] += 1
+
+    report["orphans_removed"] = await cleanup_orphan_go2rtc_streams()
+    return report
+
+
 async def create_nvr_camera(
     nvr: NvrRecord,
     channel: int,
@@ -488,9 +563,7 @@ async def create_nvr_camera(
     quality: str = "high",
 ) -> CameraRecord:
     """Đăng ký kênh NVR vào go2rtc rồi lưu camera. Ném lỗi nếu đăng ký hỏng."""
-    # subtype 0 = luồng chính (nét, cho AI đọc biển), 1 = luồng phụ.
-    subtype = 0 if quality == "high" else 1
-    rtsp_url = nvr_live_source(nvr, channel, subtype=subtype)
+    rtsp_url = nvr_live_source(nvr, channel, subtype=_subtype_of(quality))
     stream_key = f"{nvr.id}_{channel}"
     await register_go2rtc_stream(stream_key, rtsp_url)
 
@@ -503,6 +576,7 @@ async def create_nvr_camera(
         nvr_id=nvr.id,
         channel=channel,
         stream_key=stream_key,
+        quality="sub" if quality == "sub" else "high",
     )
     database.add_camera(cam)
     return cam
@@ -572,6 +646,43 @@ async def update_camera(camera_id: str, data: CameraUpdate) -> dict:
 
     updated = database.get_camera(camera_id) or camera
     return {"status": "ok", "camera": camera_to_public(updated)}
+
+
+@app.post("/api/cameras/bulk")
+async def bulk_update_cameras(data: CameraBulkAction) -> dict:
+    """Áp một thao tác cho nhiều camera đã chọn.
+
+    Làm ở phía máy chủ thay vì để trình duyệt bắn từng yêu cầu: chọn cả 19
+    camera là 19 lượt gọi chồng nhau, đủ làm nghẽn khâu chuyển tiếp cổng.
+    Camera nào lỗi thì bỏ qua và báo lại, không làm hỏng cả mẻ.
+    """
+    if data.action == "location" and not data.location:
+        raise HTTPException(status_code=422, detail="Thiếu vị trí mới")
+
+    affected = 0
+    failed: list[dict] = []
+    for camera_id in data.ids:
+        camera = database.get_camera(camera_id)
+        if not camera:
+            failed.append({"id": camera_id, "reason": "Không còn tồn tại"})
+            continue
+        try:
+            if data.action == "delete":
+                await delete_camera(camera_id)
+            elif data.action == "location":
+                database.update_camera(camera_id, {"location": data.location})
+            else:
+                enabled = data.action == "enable"
+                database.update_camera(camera_id, {"enabled": 1 if enabled else 0})
+                if camera_id in workers:
+                    workers[camera_id].set_enabled(enabled)
+            affected += 1
+        except Exception as exc:
+            failed.append(
+                {"id": camera_id, "reason": f"{type(exc).__name__}: {exc}"}
+            )
+
+    return {"status": "ok", "affected": affected, "failed": failed}
 
 import shutil
 import uuid
@@ -661,8 +772,28 @@ def get_camera_unrecognized(camera_id: str) -> dict:
         "items": workers[camera_id].get_unrecognized_snapshot(),
     }
 
-def nvr_to_public(nvr: dict, counts: dict[str, int]) -> NvrPublic:
-    """Không bao giờ trả mật khẩu ra API."""
+def nvr_to_public(
+    nvr: dict,
+    counts: dict[str, int],
+    all_cameras: list[dict] | None = None,
+) -> NvrPublic:
+    """Không bao giờ trả mật khẩu ra API.
+
+    all_cameras: truyền vào để KHỎI quét lại bảng camera cho từng đầu ghi —
+    danh sách NVR gọi hàm này một lần mỗi NVR, để nó tự đọc thì số lần quét
+    toàn bảng nhân lên theo số đầu ghi.
+    """
+    cameras = (
+        [cam for cam in all_cameras if cam.get("nvr_id") == nvr["id"]]
+        if all_cameras is not None
+        else _nvr_cameras(nvr["id"])
+    )
+    streaming = sum(
+        1
+        for cam in cameras
+        if workers.get(cam["id"]) is not None
+        and workers[cam["id"]].status().get("stream_connected")
+    )
     return NvrPublic(
         id=nvr["id"],
         name=nvr["name"],
@@ -675,13 +806,20 @@ def nvr_to_public(nvr: dict, counts: dict[str, int]) -> NvrPublic:
         status=nvr["status"],
         last_seen_at=nvr.get("last_seen_at"),
         camera_count=counts.get(nvr["id"], 0),
+        cameras_streaming=streaming,
+        cameras_enabled=sum(1 for cam in cameras if cam.get("enabled", 1)),
+        status_detail=NVR_STATUS_DETAIL.get(nvr["id"]),
     )
 
 
 @app.get("/api/nvrs", response_model=list[NvrPublic])
 def list_nvrs() -> list[NvrPublic]:
     counts = database.count_cameras_by_nvr()
-    return [nvr_to_public(n, counts) for n in database.list_nvrs()]
+    all_cameras = database.list_cameras()
+    return [
+        nvr_to_public(n, counts, all_cameras)
+        for n in database.list_nvrs()
+    ]
 
 
 @app.post("/api/nvrs", response_model=NvrPublic)
@@ -701,8 +839,12 @@ def create_nvr(data: NvrCreate) -> NvrPublic:
     return nvr_to_public(asdict(nvr), {})
 
 
+# Sửa những trường này là URL RTSP đã đăng ký trong go2rtc thành SAI.
+_CONNECTION_FIELDS = frozenset({"vendor", "host", "rtsp_port", "username", "password"})
+
+
 @app.put("/api/nvrs/{nvr_id}", response_model=NvrPublic)
-def update_nvr(nvr_id: str, data: NvrUpdate) -> NvrPublic:
+async def update_nvr(nvr_id: str, data: NvrUpdate) -> NvrPublic:
     current = database.get_nvr(nvr_id)
     if not current:
         raise HTTPException(status_code=404, detail="NVR not found")
@@ -722,33 +864,141 @@ def update_nvr(nvr_id: str, data: NvrUpdate) -> NvrPublic:
 
     database.update_nvr(nvr_id, changes)
     updated = database.get_nvr(nvr_id) or current
+
+    # URL RTSP kèm tài khoản/mật khẩu được nhúng thẳng vào cấu hình go2rtc lúc
+    # thêm camera. Trước đây sửa mật khẩu chỉ ghi vào cơ sở dữ liệu, go2rtc vẫn
+    # dùng mật khẩu cũ nên MỌI camera của đầu ghi chết lặng, không báo lỗi gì,
+    # và cách duy nhất để cứu là xoá đi thêm lại từng cái.
+    if _CONNECTION_FIELDS & changes.keys():
+        try:
+            report = await repair_nvr_streams(NvrRecord(**updated))
+            LOGGER.info(
+                "Đăng ký lại %s luồng cho NVR %s sau khi đổi kết nối",
+                report["streams_reregistered"],
+                nvr_id,
+            )
+        except Exception:
+            LOGGER.exception("Không đăng ký lại được luồng cho NVR %s", nvr_id)
+
     return nvr_to_public(updated, database.count_cameras_by_nvr())
 
 
-@app.post("/api/nvrs/{nvr_id}/probe")
-async def probe_nvr(nvr_id: str) -> dict:
-    """Kiểm tra kết nối tới NVR: mở TCP tới cổng RTSP."""
-    nvr_dict = database.get_nvr(nvr_id)
-    if not nvr_dict:
-        raise HTTPException(status_code=404, detail="NVR not found")
-    nvr = NvrRecord(**nvr_dict)
+async def _diagnose_nvr(nvr: NvrRecord) -> tuple[str, str]:
+    """Chẩn đoán đầu ghi theo hai bước, trả về (trạng thái, lý do đọc được).
 
-    status = "offline"
+    Chỉ mở TCP là chưa đủ: đầu ghi vẫn nghe cổng RTSP khi mật khẩu sai hay khi
+    hết slot kết nối, nên trạng thái "trực tuyến" cũ vẫn xanh trong lúc toàn bộ
+    camera đang chết. Bước hai hỏi DESCRIBE thật bằng tài khoản đang lưu.
+    """
     try:
         _, writer = await asyncio.wait_for(
             asyncio.open_connection(nvr.host, nvr.rtsp_port), timeout=4.0
         )
-        status = "online"
         writer.close()
         try:
             await writer.wait_closed()
         except Exception:
             pass
     except Exception:
-        status = "offline"
+        return "offline", f"Không mở được cổng RTSP {nvr.rtsp_port} tới {nvr.host}."
 
+    cameras = _nvr_cameras(nvr.id)
+    channel = next(
+        (int(cam["channel"]) for cam in cameras if cam.get("channel")), 1
+    )
+    try:
+        result = await check_nvr_credentials(nvr, channel)
+    except Exception as exc:
+        return "unknown", f"Không kiểm tra được luồng: {type(exc).__name__}"
+
+    if result == "online":
+        return "online", f"Cổng RTSP mở, kênh {channel} trả về hình."
+    if result == "unauthorized":
+        return "unauthorized", (
+            f"Cổng RTSP mở nhưng đầu ghi từ chối tài khoản "
+            f'"{nvr.username}". Sửa lại mật khẩu rồi bấm Sửa chữa.'
+        )
+    if result == "offline":
+        return "offline", (
+            f"Cổng RTSP mở nhưng kênh {channel} không trả về hình — "
+            "kênh có thể đã bị xoá hoặc đầu ghi hết slot kết nối."
+        )
+    return "unknown", "Đầu ghi trả lời nhưng không đọc được kết quả."
+
+
+@app.post("/api/nvrs/{nvr_id}/probe")
+async def probe_nvr(nvr_id: str) -> dict:
+    """Kiểm tra đầu ghi: mở cổng RTSP rồi hỏi DESCRIBE thật bằng tài khoản."""
+    nvr_dict = database.get_nvr(nvr_id)
+    if not nvr_dict:
+        raise HTTPException(status_code=404, detail="NVR not found")
+    nvr = NvrRecord(**nvr_dict)
+
+    status, detail = await _diagnose_nvr(nvr)
     database.update_nvr_status(nvr_id, status)
-    return {"id": nvr_id, "status": status, "rtsp_port": nvr.rtsp_port}
+    NVR_STATUS_DETAIL[nvr_id] = detail
+    return {
+        "id": nvr_id,
+        "status": status,
+        "detail": detail,
+        "rtsp_port": nvr.rtsp_port,
+    }
+
+
+@app.post("/api/nvrs/{nvr_id}/repair")
+async def repair_nvr(nvr_id: str) -> dict:
+    """Sửa chữa đầu ghi: đăng ký lại luồng, dọn luồng mồ côi, bật lại worker."""
+    nvr_dict = database.get_nvr(nvr_id)
+    if not nvr_dict:
+        raise HTTPException(status_code=404, detail="NVR not found")
+    nvr = NvrRecord(**nvr_dict)
+
+    status, detail = await _diagnose_nvr(nvr)
+    database.update_nvr_status(nvr_id, status)
+    NVR_STATUS_DETAIL[nvr_id] = detail
+    if status == "unauthorized":
+        # Đăng ký lại bằng mật khẩu sai chỉ tổ làm đầu ghi khoá tài khoản.
+        return {
+            "status": "blocked",
+            "nvr_status": status,
+            "detail": detail,
+            "report": None,
+        }
+
+    report = await repair_nvr_streams(nvr)
+    return {
+        "status": "ok",
+        "nvr_status": status,
+        "detail": detail,
+        "report": report,
+    }
+
+
+@app.get("/api/cameras/{camera_id}/snapshot", include_in_schema=False)
+async def camera_snapshot(camera_id: str, width: int = Query(default=320, ge=80, le=1920)) -> Response:
+    """Ảnh tĩnh mới nhất của camera, lấy qua go2rtc.
+
+    LUÔN truyền width: ảnh gốc 2560x1440 nặng ~280KB và mất ~5s, còn bản 320px
+    chỉ ~12KB trong ~2s — chênh lệch đó quyết định việc bảng quản lý có dùng
+    được hay không khi hiện hàng chục ảnh cùng lúc.
+    """
+    if not database.get_camera(camera_id):
+        raise HTTPException(status_code=404, detail="Camera not found")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=3.0)) as client:
+            upstream = await client.get(
+                f"{settings.go2rtc_url}/api/frame.jpeg",
+                params={"src": camera_id, "width": width},
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail="go2rtc không phản hồi") from exc
+    if not upstream.is_success or not upstream.content:
+        raise HTTPException(status_code=503, detail="Camera chưa có hình")
+    return Response(
+        content=upstream.content,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.delete("/api/nvrs/{nvr_id}")
@@ -991,10 +1241,10 @@ async def get_health_timeline(
     return dict(zip(camera_ids, timelines, strict=True))
 
 
-def _asset_version() -> str:
-    """Vân tay theo thời điểm sửa của app.js/styles.css để phá cache trình duyệt."""
+def _asset_version(*names: str) -> str:
+    """Vân tay theo thời điểm sửa của tài nguyên để phá cache trình duyệt."""
     stamps = []
-    for name in ("app.js", "styles.css"):
+    for name in names:
         try:
             stamps.append(int((STATIC_DIR / name).stat().st_mtime))
         except OSError:
@@ -1002,22 +1252,38 @@ def _asset_version() -> str:
     return str(max(stamps))
 
 
-@app.get("/", include_in_schema=False)
-def serve_index() -> Response:
-    """Gắn ?v=<mtime> vào app.js/styles.css.
+def _serve_page(html_name: str, css_name: str, js_name: str) -> Response:
+    """Gắn ?v=<mtime> vào CSS/JS của trang.
 
     Nếu không có, trình duyệt vẫn dùng JS/CSS cũ sau khi cập nhật, dẫn tới
     giao diện mới nhưng mã cũ -> màn hình trống.
     """
-    version = _asset_version()
-    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    html = html.replace('href="/styles.css"', f'href="/styles.css?v={version}"')
-    html = html.replace('src="/app.js"', f'src="/app.js?v={version}"')
+    version = _asset_version(css_name, js_name)
+    html = (STATIC_DIR / html_name).read_text(encoding="utf-8")
+    html = html.replace(f'href="/{css_name}"', f'href="/{css_name}?v={version}"')
+    html = html.replace(f'src="/{js_name}"', f'src="/{js_name}?v={version}"')
     return Response(
         content=html,
         media_type="text/html; charset=utf-8",
         headers={"Cache-Control": "no-cache"},
     )
+
+
+@app.get("/", include_in_schema=False)
+def serve_index() -> Response:
+    return _serve_page("index.html", "styles.css", "app.js")
+
+
+@app.get("/wall", include_in_schema=False)
+def serve_wall() -> Response:
+    """Tường video cho màn hình lớn phòng trực."""
+    return _serve_page("wall.html", "wall.css", "wall.js")
+
+
+@app.get("/nvr", include_in_schema=False)
+def serve_nvr() -> Response:
+    """Trang quản lý đầu ghi NVR và camera."""
+    return _serve_page("nvr.html", "styles.css", "nvr.js")
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
