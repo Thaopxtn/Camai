@@ -1021,6 +1021,8 @@ class RecognitionWorker:
         # Xe đã rời khung hình mà không đọc được biển số.
         self._vehicle_lock = threading.RLock()
         self._vehicle_previews: dict[int, dict[str, Any]] = {}
+        # track_id -> (số lần đã đọc biển, diện tích hộp xe lần đọc gần nhất)
+        self._ocr_attempts: dict[int, tuple[int, float]] = {}
         self._pending_unrecognized: list[dict[str, Any]] = []
         self._unrecognized = collections.deque(maxlen=24)
         self._stop_event = threading.Event()
@@ -1235,16 +1237,30 @@ class RecognitionWorker:
         thậm chí được phóng to.
 
         Bỏ qua xe đã đọc được biển: đọc lại mỗi khung chỉ tốn GPU vô ích.
+
+        Và HẠN CHẾ SỐ LẦN ĐỌC MỖI XE. Nếu cứ thấy xe là đọc, một chiếc nằm trong
+        khung 5 giây sinh 10-20 lượt OCR. Đo được 19 xe tạo ~38 lượt/giây trong
+        khi 2 tiến trình OCR chỉ kham ~11 lượt/giây: hàng đợi chạm trần 128 và
+        bắt đầu rơi 8,5 khung/giây. Sau vài lần đầu, chỉ đọc lại khi xe TO THÊM
+        rõ rệt — tức đang tiến lại gần và ảnh biển sẽ nét hơn hẳn.
         """
         if not objects:
             return []
 
         with self._vehicle_lock:
+            live_ids = {track.track_id for track in self._vehicle_tracker.live_tracks()}
             da_doc = {
                 track.track_id
                 for track in self._vehicle_tracker.live_tracks()
                 if track.plate_seen
             }
+            # Xe đã rời khung thì bỏ luôn bộ đếm, tránh phình theo thời gian.
+            for stale in [key for key in self._ocr_attempts if key not in live_ids]:
+                del self._ocr_attempts[stale]
+
+        max_attempts = getattr(self.settings, "ocr_max_attempts_per_track", 8)
+        min_attempts = getattr(self.settings, "ocr_min_attempts_per_track", 3)
+        growth = getattr(self.settings, "ocr_retry_area_growth", 1.2)
 
         boxes: list[tuple[int, int, int, int]] = []
         for obj in objects:
@@ -1261,6 +1277,15 @@ class RecognitionWorker:
             x1, y1, x2, y2 = (int(v) for v in obj["box"])
             width = max(1, x2 - x1)
             height = max(1, y2 - y1)
+
+            if track_key is not None:
+                attempts, last_area = self._ocr_attempts.get(track_key, (0, 0.0))
+                area = float(width * height)
+                if attempts >= max_attempts:
+                    continue
+                if attempts >= min_attempts and area < last_area * growth:
+                    continue
+                self._ocr_attempts[track_key] = (attempts + 1, area)
             # Nới vừa phải: biển có thể nhô ra ngoài khung xe, và bộ dò cần
             # chút bối cảnh. Nới nhiều quá là quay lại đúng bệnh cũ.
             pad_x = max(16, round(width * 0.15))
@@ -1690,6 +1715,22 @@ class RecognitionWorker:
         self._completion_marker.write_text(utc_now(), encoding="utf-8")
         self._update_status(file_completed=True)
 
+    def _queue_item_too_old(self, item: dict[str, Any]) -> bool:
+        """Mục chờ quá lâu thì đọc xong cũng không gắn được vào xe nào.
+
+        Không áp cho nguồn là tệp video: ở đó mốc thời gian khung không phản ánh
+        thời gian thật, bỏ theo tuổi sẽ vứt sạch nội dung.
+        """
+        max_age = getattr(self.settings, "ai_queue_max_item_age_seconds", 3.0)
+        if max_age <= 0:
+            return False
+        if str(self.camera.rtsp_url or "").startswith("file://"):
+            return False
+        captured = item.get("frame_captured_at")
+        if not isinstance(captured, (int, float)):
+            return False
+        return (time.time() - float(captured)) > max_age
+
     def _run_consumer(self) -> None:
         while not self._stop_event.is_set():
             if not self._enabled:
@@ -1700,6 +1741,16 @@ class RecognitionWorker:
                 item = self._queue.get(timeout=1.0)
             except queue.Empty:
                 self._flush_expired_tracks()
+                continue
+
+            if self._queue_item_too_old(item):
+                self.drops_counter.tick()
+                self._remove_queue_files(
+                    Path(item["full_frame_path"]),
+                    Path(item["roi_frame_path"]),
+                    Path(item["json_path"]),
+                )
+                self._queue.task_done()
                 continue
 
             full_frame = None

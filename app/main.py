@@ -143,6 +143,64 @@ async def register_camera_to_go2rtc(camera_id: str, rtsp_url: str) -> None:
             )
 
 
+async def go2rtc_stream_names() -> set[str]:
+    """Tên các luồng go2rtc đang có. Hỏng thì trả rỗng, đừng chặn khởi động."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0)) as client:
+            response = await client.get(f"{settings.go2rtc_url}/api/streams")
+            response.raise_for_status()
+            return set(response.json() or {})
+    except Exception:
+        LOGGER.warning("Không đọc được danh sách luồng go2rtc")
+        return set()
+
+
+async def ensure_nvr_source_stream(camera: CameraRecord) -> None:
+    """Dựng lại luồng gốc từ NVR nếu go2rtc đã mất nó.
+
+    Luồng stream_key (mang thông tin đăng nhập NVR) chỉ được tạo LÚC THÊM
+    camera. go2rtc giữ luồng trong bộ nhớ, nên nó khởi động lại là toàn bộ luồng
+    gốc biến mất — luồng mang tên camera vẫn còn nhưng trỏ vào một luồng không
+    tồn tại, go2rtc báo "wrong response on DESCRIBE" và MỌI camera của đầu ghi
+    chết cho tới khi xoá đi thêm lại từng cái.
+    """
+    if not (camera.nvr_id and camera.channel and camera.stream_key):
+        return
+    nvr_dict = await asyncio.to_thread(database.get_nvr, camera.nvr_id)
+    if not nvr_dict:
+        return
+    source = nvr_live_source(
+        NvrRecord(**nvr_dict),
+        int(camera.channel),
+        subtype=_subtype_of(camera.quality),
+    )
+    await register_go2rtc_stream(camera.stream_key, source)
+    LOGGER.info("Dựng lại luồng gốc %s cho camera %s", camera.stream_key, camera.id)
+
+
+async def restore_missing_source_streams(cameras: list[CameraRecord]) -> int:
+    """Dựng lại những luồng gốc mà go2rtc đã mất.
+
+    Chạy NỀN, song song với việc khởi động worker: hỏi danh sách luồng là một
+    yêu cầu HTTP, để nó chặn khởi động thì camera phải chờ mới lên được.
+    """
+    existing = await go2rtc_stream_names()
+    if not existing:
+        return 0
+    restored = 0
+    for camera in cameras:
+        if not camera.stream_key or camera.stream_key in existing:
+            continue
+        try:
+            await ensure_nvr_source_stream(camera)
+            restored += 1
+        except Exception:
+            LOGGER.warning(
+                "Không dựng lại được luồng gốc cho camera %s", camera.id
+            )
+    return restored
+
+
 async def initialize_camera_worker(
     camera: CameraRecord,
 ) -> RecognitionWorker | None:
@@ -284,6 +342,7 @@ async def lifespan(_: FastAPI):
     )
     monitor_task = asyncio.create_task(health_monitor_loop())
     nvr_task = asyncio.create_task(nvr_status_loop())
+    restore_task = asyncio.create_task(restore_missing_source_streams(cameras))
     # KHÔNG await: dọn luồng mồ côi là một yêu cầu HTTP tới go2rtc, riêng phần
     # chờ kết nối đã tới 4 giây. Đây là việc dọn dẹp, không phải điều kiện để
     # chạy, nên cho xuống cuối hàng và chạy nền.
@@ -292,11 +351,13 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         cleanup_task.cancel()
+        restore_task.cancel()
         initializer_task.cancel()
         monitor_task.cancel()
         nvr_task.cancel()
         await asyncio.gather(
             cleanup_task,
+            restore_task,
             initializer_task,
             monitor_task,
             nvr_task,

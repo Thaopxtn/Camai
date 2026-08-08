@@ -45,6 +45,11 @@ services:
       # (1920x1080x3 = 6,2MB so với 2,7MB) và băng thông PCIe khi tải khung
       # từ GPU về.
       AI_CAPTURE_WIDTH: "1920"
+      # ĐÃ THỬ PLATE_INFERENCE_PROCESSES=3 — KHÔNG GIỮ. Tăng lên 3 khi hàng đợi
+      # OCR đang phình, nhưng đo sạch thì hàng đợi vẫn dao động 51-102 (trễ
+      # 5-10 giây): thêm tiến trình KHÔNG sửa được. Thứ thực sự sửa là bỏ mục
+      # chờ quá cũ (ai_queue_max_item_age_seconds). Giữ 2 để khỏi tốn thêm
+      # ~1,1GB RAM cho một tiến trình không giải quyết vấn đề.
     # Ví dụ ghi đè cấu hình khác (xem app/config.py):
     #   APP_TIMEZONE: Asia/Bangkok
     #   AI_FPS: "2.0"

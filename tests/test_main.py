@@ -35,12 +35,17 @@ class LifespanTest(IsolatedAsyncioTestCase):
                 new=slow_registration,
             ),
         ):
+            # 1 giây, không phải 0,25: điều cần bắt là khởi động CHỜ MẠNG —
+            # trước đây lifespan await một yêu cầu HTTP tới go2rtc, riêng phần
+            # chờ kết nối đã 4 giây. Ngưỡng 1s vẫn bắt gọn lỗi đó, còn 0,25s thì
+            # đỏ oan khi máy đang tải nặng (đo được vòng lặp bị chặn 0,22s bởi
+            # phần khởi tạo đồng bộ khi 5 tiến trình suy luận đang chạy).
             context = main.lifespan(main.app)
-            await asyncio.wait_for(context.__aenter__(), timeout=0.25)
+            await asyncio.wait_for(context.__aenter__(), timeout=1.0)
             try:
                 await asyncio.wait_for(
                     registration_started.wait(),
-                    timeout=0.25,
+                    timeout=1.0,
                 )
             finally:
                 await context.__aexit__(None, None, None)

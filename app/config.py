@@ -108,6 +108,28 @@ class Settings(BaseSettings):
     )
     # Xe phải xuất hiện đủ số khung này mới bị coi là "không đọc được biển".
     unrecognized_min_track_hits: int = Field(default=4, ge=1, le=60)
+    # Số lần đọc biển tối đa cho MỘT xe. Cắt ảnh theo hộp xe làm mỗi xe bị đọc
+    # lại ở mọi khung cho tới khi ra biển: xe nằm trong khung 5 giây là 10-20
+    # lượt OCR cho cùng một chiếc. Đo được 19 xe sinh ~38 lượt/giây trong khi
+    # 2 tiến trình OCR chỉ kham ~11 lượt/giây -> hàng đợi phình tới 97.
+    # ĐÃ THỬ SIẾT XUỐNG 5/2/1.25 — ĐỪNG LẶP LẠI. Hàng đợi về 0 rất đẹp nhưng
+    # kết quả thật tệ hẳn: 15,1 -> 2,0 sự kiện/phút và xe trượt 28 -> 107. Đó là
+    # tối ưu vào chỉ số trung gian (độ dài hàng đợi) thay vì mục tiêu (đọc được
+    # biển). Việc chặn độ trễ đã có ai_queue_max_item_age_seconds lo, nên ở đây
+    # cứ thử hào phóng: mục nào tới muộn sẽ tự bị bỏ.
+    ocr_max_attempts_per_track: int = Field(default=12, ge=1, le=60)
+    # Vài lần đầu luôn thử, kể cả xe chưa to lên: xe ở xa vẫn có thể đọc được.
+    ocr_min_attempts_per_track: int = Field(default=4, ge=1, le=20)
+    # Sau đó chỉ thử lại khi xe TO THÊM chừng này, tức đang tiến lại gần và ảnh
+    # biển sẽ nét hơn hẳn — đọc lại cùng một cỡ ảnh chỉ tốn GPU cho cùng kết quả.
+    ocr_retry_area_growth: float = Field(default=1.15, ge=1.0, le=4.0)
+    # Bỏ mục chờ đọc biển đã quá cũ. Khi quá tải, hàng đợi phình tới 107 mục
+    # (~10 giây trễ) trong khi track hết hạn sau ai_track_timeout_seconds (1,5s)
+    # và việc ghép biển vào xe chỉ dung sai ~2s: đọc xong cũng không gắn được
+    # vào xe nào, tốn GPU cho kết quả bỏ đi VÀ đẩy các khung mới ra sau hàng.
+    # Bỏ mục cũ làm độ trễ bị chặn theo thiết kế, hàng đợi tự ổn định.
+    # 0 = tắt (dùng cho video tải lên, nơi mốc thời gian không phản ánh thực tế).
+    ai_queue_max_item_age_seconds: float = Field(default=3.0, ge=0.0, le=120.0)
     # Ngưỡng tin cậy RIÊNG cho cột "không đọc được biển".
     # vehicle_detection_confidence để rất thấp (0.05) nhằm không đứt khung
     # tracking, nhưng cột này cần xe thật để người dùng kiểm tra thủ công.
