@@ -123,6 +123,20 @@ class Settings(BaseSettings):
     # Sau đó chỉ thử lại khi xe TO THÊM chừng này, tức đang tiến lại gần và ảnh
     # biển sẽ nét hơn hẳn — đọc lại cùng một cỡ ảnh chỉ tốn GPU cho cùng kết quả.
     ocr_retry_area_growth: float = Field(default=1.15, ge=1.0, le=4.0)
+    # Bỏ qua xe QUÁ NHỎ để đọc nổi biển. Biển chiếm khoảng 1/3 bề ngang xe máy
+    # và 1/5 bề ngang ô tô, mà biển nhỏ nhất từng đọc được đo là 37px — nên xe
+    # hẹp hơn 64px thì biển chỉ còn ~13-21px, dưới ngưỡng đó khá xa.
+    #
+    # Đo trên 90 xe của 8 camera (bề ngang LỚN NHẤT trong đời mỗi track, ở
+    # AI_CAPTURE_WIDTH=1920): trung vị 109px, 25% dưới 82px.
+    #   64px  -> bỏ ~15% số xe   (mặc định: gần như không thể mất biển)
+    #   80px  -> bỏ ~24%
+    #   100px -> bỏ ~41%
+    #   120px -> bỏ ~52%
+    # Nâng lên tiết kiệm nhiều hơn nhưng có rủi ro. Đã có tiền lệ: siết số lần
+    # đọc mỗi xe từ 12 xuống 5 làm sản lượng tụt 15,1 -> 2,0 sự kiện/phút.
+    # Nâng thì phải ĐO lại sản lượng, đừng nâng theo cảm tính. 0 = tắt.
+    ocr_min_vehicle_width_px: int = Field(default=64, ge=0, le=2000)
     # Bỏ mục chờ đọc biển đã quá cũ. Khi quá tải, hàng đợi phình tới 107 mục
     # (~10 giây trễ) trong khi track hết hạn sau ai_track_timeout_seconds (1,5s)
     # và việc ghép biển vào xe chỉ dung sai ~2s: đọc xong cũng không gắn được

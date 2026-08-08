@@ -25,6 +25,12 @@ services:
       - "8000:8000"            # giao diện web + API: http://localhost:8000
     volumes:
       - ./data:/data           # database, ảnh sự kiện, hàng đợi — nằm ở backend/data
+      # Nhớ đệm mô hình AI. KHÔNG để trong container: mỗi lần dựng lại là tải
+      # lại, và 5 tiến trình suy luận khởi động cùng lúc ĐUA NHAU tải cùng một
+      # tệp -> tệp hỏng, onnxruntime báo INVALID_PROTOBUF và OCR chết câm lặng
+      # (đã xảy ra: sản lượng tụt còn 0,37 sự kiện/phút mà không có dấu hiệu gì
+      # ngoài log). Có volume thì tải đúng một lần rồi thôi.
+      - model-cache:/root/.cache
     # Tiến trình nhận diện nhận khung hình qua /dev/shm. Mặc định Docker chỉ
     # cấp 64MB — cấp phát lười nên tạo được nhưng đầy ngay khi khung bắt đầu
     # chảy, làm tiến trình sập và khởi động lại liên tục.
@@ -62,3 +68,7 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu, video]   # video = NVDEC giải mã bằng GPU
+
+volumes:
+  # Nhớ đệm mô hình AI, xem chú thích ở backend.volumes.
+  model-cache:

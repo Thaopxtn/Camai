@@ -1318,6 +1318,7 @@ class RecognitionWorker:
         max_attempts = getattr(self.settings, "ocr_max_attempts_per_track", 8)
         min_attempts = getattr(self.settings, "ocr_min_attempts_per_track", 3)
         growth = getattr(self.settings, "ocr_retry_area_growth", 1.2)
+        min_width = getattr(self.settings, "ocr_min_vehicle_width_px", 0)
 
         boxes: list[tuple[int, int, int, int]] = []
         for obj in objects:
@@ -1341,6 +1342,11 @@ class RecognitionWorker:
 
             width = max(1, x2 - x1)
             height = max(1, y2 - y1)
+
+            # Xe quá nhỏ thì biển không thể đọc nổi — đọc chỉ tốn GPU. Xem
+            # ocr_min_vehicle_width_px trong config.py để biết ngưỡng lấy từ đâu.
+            if width < min_width:
+                continue
 
             if track_key is not None:
                 attempts, last_area = self._ocr_attempts.get(track_key, (0, 0.0))
