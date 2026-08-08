@@ -22,8 +22,10 @@ const LAYOUTS = [
   { key: "grid-16", kind: "grid", cols: 4, rows: 4, span: 1, slots: 16, label: "4×4" },
   // Ô ưu tiên chiếm khối span×span, phần còn lại lấp quanh:
   // sức chứa = cols*rows - span² + 1.
-  { key: "spot-6", kind: "spot", cols: 3, rows: 3, span: 2, slots: 6, label: "Ưu tiên 1+5" },
-  { key: "spot-8", kind: "spot", cols: 4, rows: 4, span: 3, slots: 8, label: "Ưu tiên 1+7" },
+  // Nhãn ngắn: đây là thanh hẹp trên màn hình treo tường. Ý nghĩa đầy đủ nằm ở
+  // thuộc tính title của nút.
+  { key: "spot-6", kind: "spot", cols: 3, rows: 3, span: 2, slots: 6, label: "1+5" },
+  { key: "spot-8", kind: "spot", cols: 4, rows: 4, span: 3, slots: 8, label: "1+7" },
 ];
 
 const DWELL_MS = 20000;
@@ -569,7 +571,7 @@ function drawTileRoi(tile, camera) {
 }
 
 function renderPager(pages) {
-  els.pagerCount.textContent = `Trang ${state.page + 1}/${pages}`;
+  els.pagerCount.textContent = `${state.page + 1}/${pages}`;
   if (els.pagerDots.childElementCount !== pages) {
     els.pagerDots.replaceChildren();
     for (let index = 0; index < pages; index += 1) {

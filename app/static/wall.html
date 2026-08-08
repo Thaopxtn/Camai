@@ -23,75 +23,73 @@
           <span class="rail-title"><strong>CamAI</strong><small>Tường video</small></span>
         </a>
 
+        <!-- Chỉ giữ số liệu người trực NHÌN LIÊN TỤC. Ngày tháng và tổng biển
+             hôm nay đã chuyển sang trang tổng quan: ở tường video chúng chỉ
+             chiếm chỗ của video. -->
         <div class="rail-readouts">
           <div class="readout is-clock">
-            <span>Giờ hệ thống</span>
             <strong id="clock">--:--:--</strong>
           </div>
-          <div class="readout">
-            <span>Ngày</span>
-            <strong id="today-date">--/--/----</strong>
-          </div>
-          <div class="rail-live">
+          <div class="rail-live" title="Camera có luồng">
             <span class="readout-dot" id="link-dot" aria-hidden="true"></span>
-            <div class="readout">
-              <span>Camera trực tuyến</span>
-              <strong id="online-count">--<span class="unit" id="online-total"></span></strong>
-            </div>
+            <strong id="online-count">--<span class="unit" id="online-total"></span></strong>
           </div>
-          <div class="readout">
-            <span>Xe đang bám</span>
+          <div class="readout is-tracked" title="Xe đang bám">
             <strong id="tracked-count">--</strong>
           </div>
-          <div class="readout">
-            <span>Biển đọc được hôm nay</span>
-            <strong id="today-count">--</strong>
-          </div>
+          <span hidden id="today-date"></span>
+          <span hidden id="today-count"></span>
         </div>
 
         <div class="rail-controls">
-          <div class="layout-group" role="group" aria-label="Bố cục hiển thị" id="layout-group"></div>
+          <div class="rail-group" role="group" aria-label="Bố cục hiển thị">
+            <div class="layout-group" id="layout-group"></div>
+          </div>
 
-          <button class="rail-button" id="rotate-button" type="button" aria-pressed="false" title="Tự chuyển trang (phím cách)">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.1 7A8 8 0 1 0 20 14h-2.1a6 6 0 1 1-.35-4H14v2h7V5h-2v2Z" /></svg>
-            <span id="rotate-label">Xoay trang</span>
-          </button>
+          <div class="rail-group" role="group" aria-label="Hiển thị">
+            <button class="rail-button" id="only-ai-button" type="button" aria-pressed="false" title="Chỉ hiện camera đang bật AI (A)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7.5v5c0 4.6 3.8 8.4 9 8.5 5.2-.1 9-3.9 9-8.5v-5L12 3Zm-1 12-3-3 1.4-1.4L11 12.2l4.6-4.6L17 9l-6 6Z" /></svg>
+              <span>Chỉ AI</span>
+            </button>
+            <button class="rail-button" id="roi-button" type="button" aria-pressed="false" title="Hiện phạm vi nhận diện (R)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h4V3H3a2 2 0 0 0-2 2v4h2V5Zm14-2v2h4v4h2V5a2 2 0 0 0-2-2h-4ZM3 15H1v4a2 2 0 0 0 2 2h4v-2H3v-4Zm18 4h-4v2h4a2 2 0 0 0 2-2v-4h-2v4ZM7 9h10v6H7V9Z" /></svg>
+              <span>Vùng AI</span>
+            </button>
+            <button class="rail-button" id="ticker-button" type="button" aria-pressed="true" title="Dải biển số mới nhận (T)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v4H3V6Zm0 8h11v4H3v-4Zm13 0h5v4h-5v-4Z" /></svg>
+              <span>Biển số</span>
+            </button>
+            <label class="rail-select" title="Thứ tự sắp xếp camera">
+              <select id="sort-select" aria-label="Thứ tự sắp xếp camera">
+                <option value="ten">Tên</option>
+                <option value="vitri">Vị trí</option>
+                <option value="loi">Mất luồng trước</option>
+                <option value="xe">Nhiều xe nhất</option>
+              </select>
+            </label>
+          </div>
 
-          <button class="rail-button" id="only-ai-button" type="button" aria-pressed="false" title="Chỉ hiện camera đang bật AI (A)">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7.5v5c0 4.6 3.8 8.4 9 8.5 5.2-.1 9-3.9 9-8.5v-5L12 3Zm-1 12-3-3 1.4-1.4L11 12.2l4.6-4.6L17 9l-6 6Z" /></svg>
-            <span>Chỉ AI</span>
-          </button>
+          <div class="rail-group" role="group" aria-label="Trang">
+            <button class="rail-button" id="rotate-button" type="button" aria-pressed="false" title="Tự chuyển trang (phím cách)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.1 7A8 8 0 1 0 20 14h-2.1a6 6 0 1 1-.35-4H14v2h7V5h-2v2Z" /></svg>
+              <span id="rotate-label">Xoay trang</span>
+            </button>
+          </div>
 
-          <label class="rail-select" title="Thứ tự sắp xếp camera">
-            <span>Sắp xếp</span>
-            <select id="sort-select">
-              <option value="ten">Tên</option>
-              <option value="vitri">Vị trí</option>
-              <option value="loi">Mất luồng trước</option>
-              <option value="xe">Nhiều xe nhất</option>
-            </select>
-          </label>
-
-          <button class="rail-button" id="roi-button" type="button" aria-pressed="false" title="Hiện phạm vi nhận diện (R)">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h4V3H3a2 2 0 0 0-2 2v4h2V5Zm14-2v2h4v4h2V5a2 2 0 0 0-2-2h-4ZM3 15H1v4a2 2 0 0 0 2 2h4v-2H3v-4Zm18 4h-4v2h4a2 2 0 0 0 2-2v-4h-2v4ZM7 9h10v6H7V9Z" /></svg>
-            <span>Vùng AI</span>
-          </button>
-
-          <button class="rail-button" id="ticker-button" type="button" aria-pressed="true" title="Dải biển số mới nhận (T)">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v4H3V6Zm0 8h11v4H3v-4Zm13 0h5v4h-5v-4Z" /></svg>
-            <span>Biển số</span>
-          </button>
-
-          <button class="rail-button" id="fullscreen-button" type="button" title="Toàn màn hình (F)">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4V4Zm10 0h6v6h-2V6h-4V4ZM4 14h2v4h4v2H4v-6Zm14 0h2v6h-6v-2h4v-4Z" /></svg>
-          </button>
-
-          <button class="rail-button" id="help-button" type="button" title="Phím tắt (?)">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm.1 15.5a1.3 1.3 0 1 1 0-2.6 1.3 1.3 0 0 1 0 2.6Zm1.7-5.4c-.7.5-.9.8-.9 1.4v.3h-1.9v-.4c0-1.2.4-1.9 1.4-2.6.7-.5.9-.8.9-1.3 0-.6-.5-1-1.2-1-.8 0-1.3.4-1.4 1.2H8.8c.1-1.7 1.4-2.8 3.3-2.8 1.9 0 3.2 1 3.2 2.6 0 1-.4 1.7-1.5 2.6Z" /></svg>
-          </button>
+          <div class="rail-group is-icons" role="group" aria-label="Màn hình">
+            <button class="rail-button" id="fullscreen-button" type="button" title="Toàn màn hình (F)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4V4Zm10 0h6v6h-2V6h-4V4ZM4 14h2v4h4v2H4v-6Zm14 0h2v6h-6v-2h4v-4Z" /></svg>
+            </button>
+            <a class="rail-button" href="/" title="Về trang tổng quan và cài đặt">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h8A2.5 2.5 0 0 1 17 6.5v1.7l3.2-1.9a.55.55 0 0 1 .8.48v10.44a.55.55 0 0 1-.8.48L17 15.8v1.7a2.5 2.5 0 0 1-2.5 2.5h-8A2.5 2.5 0 0 1 4 17.5v-11Z" /></svg>
+            </a>
+            <button class="rail-button" id="help-button" type="button" title="Phím tắt (?)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm.1 15.5a1.3 1.3 0 1 1 0-2.6 1.3 1.3 0 0 1 0 2.6Zm1.7-5.4c-.7.5-.9.8-.9 1.4v.3h-1.9v-.4c0-1.2.4-1.9 1.4-2.6.7-.5.9-.8.9-1.3 0-.6-.5-1-1.2-1-.8 0-1.3.4-1.4 1.2H8.8c.1-1.7 1.4-2.8 3.3-2.8 1.9 0 3.2 1 3.2 2.6 0 1-.4 1.7-1.5 2.6Z" /></svg>
+            </button>
+          </div>
 
           <div class="pager">
-            <span class="pager-count" id="pager-count">Trang --/--</span>
+            <span class="pager-count" id="pager-count">--/--</span>
             <div class="pager-dots" id="pager-dots" role="tablist" aria-label="Trang camera"></div>
           </div>
         </div>
