@@ -1147,9 +1147,10 @@ class RecognitionWorker:
         frame_bgr: np.ndarray,
         *,
         frame_captured_at: float | None = None,
-    ) -> None:
+    ) -> list[dict[str, Any]]:
+        """Nhận diện + bám xe, TRẢ VỀ danh sách xe để cắt ảnh cho khâu đọc biển."""
         if self.vehicle_detector is None:
-            return
+            return []
 
         captured_at = frame_captured_at or time.time()
         frame_height, frame_width = frame_bgr.shape[:2]
@@ -1160,7 +1161,7 @@ class RecognitionWorker:
         estimator = getattr(self.vehicle_detector, "estimated_wait_ms", None)
         if budget > 0 and callable(estimator) and estimator() > budget:
             self.vehicle_skips_counter.tick()
-            return
+            return []
 
         try:
             detections = self.vehicle_detector.predict(frame_bgr)
@@ -1216,6 +1217,63 @@ class RecognitionWorker:
             ),
             "objects": objects,
         }
+        return objects
+
+    def _vehicle_crop_boxes(
+        self,
+        objects: list[dict[str, Any]],
+        frame_width: int,
+        frame_height: int,
+    ) -> list[tuple[int, int, int, int]]:
+        """Khung cắt quanh từng xe, toạ độ theo khung hình đầy đủ.
+
+        Vì sao cắt theo xe thay vì đưa cả khung vào: bộ dò biển là mô hình
+        384x384, mọi ảnh đưa vào đều bị ép về cỡ đó, nên thứ quyết định là TỈ LỆ
+        biển so với ảnh đưa vào chứ không phải biển to bao nhiêu pixel. Đưa
+        nguyên khung 1920x756 thì biển 170px co còn 34px — chính là ném đi phần
+        độ phân giải vừa nâng lên. Cắt quanh xe (~250px) thì biển giữ nguyên cỡ,
+        thậm chí được phóng to.
+
+        Bỏ qua xe đã đọc được biển: đọc lại mỗi khung chỉ tốn GPU vô ích.
+        """
+        if not objects:
+            return []
+
+        with self._vehicle_lock:
+            da_doc = {
+                track.track_id
+                for track in self._vehicle_tracker.live_tracks()
+                if track.plate_seen
+            }
+
+        boxes: list[tuple[int, int, int, int]] = []
+        for obj in objects:
+            # Khung dự đoán là vị trí NỘI SUY lúc mất dấu, ảnh ở đó không đáng tin.
+            if obj.get("predicted"):
+                continue
+            try:
+                track_key = int(str(obj["track_id"])[1:])
+            except (ValueError, KeyError, IndexError):
+                track_key = None
+            if track_key in da_doc:
+                continue
+
+            x1, y1, x2, y2 = (int(v) for v in obj["box"])
+            width = max(1, x2 - x1)
+            height = max(1, y2 - y1)
+            # Nới vừa phải: biển có thể nhô ra ngoài khung xe, và bộ dò cần
+            # chút bối cảnh. Nới nhiều quá là quay lại đúng bệnh cũ.
+            pad_x = max(16, round(width * 0.15))
+            pad_y = max(16, round(height * 0.15))
+            boxes.append(
+                (
+                    max(0, x1 - pad_x),
+                    max(0, y1 - pad_y),
+                    min(frame_width, x2 + pad_x),
+                    min(frame_height, y2 + pad_y),
+                )
+            )
+        return boxes
 
     @staticmethod
     def _encode_vehicle_preview(
@@ -1773,6 +1831,12 @@ class RecognitionWorker:
             return self._stream_probe
         codec = self._probe_codec(stream_url)
         size = FFmpegMjpegCapture.probe_size(stream_url)
+        # Dò lúc NVR chưa thông thì cả hai đều rỗng. Nhớ kết quả rỗng đó sẽ
+        # ghim camera vào đường JPEG chậm MÃI MÃI (thiếu size nên bỏ qua khung
+        # thô, thiếu codec nên không chọn được cuvid) dù luồng đã lên lại —
+        # chỉ nhớ khi dò được thật, lần kết nối sau sẽ dò lại.
+        if codec is None and size is None:
+            return (None, None)
         self._stream_probe = (codec, size)
         return self._stream_probe
 
@@ -2008,11 +2072,14 @@ class RecognitionWorker:
                         )
                         height, width = frame.shape[:2]
 
-                    self._detect_and_track_vehicles(
+                    tracked_objects = self._detect_and_track_vehicles(
                         frame,
                         frame_captured_at=frame_captured_at,
                     )
-                    
+                    vehicle_boxes = self._vehicle_crop_boxes(
+                        tracked_objects, width, height
+                    )
+
                     # 2. ROI Cropping (discard top portion)
                     roi_y = int(height * self.settings.ai_roi_y_min_ratio)
                     if roi_y > 0:
@@ -2072,47 +2139,60 @@ class RecognitionWorker:
                         now - last_full_scan
                         >= self.settings.ai_full_scan_interval_seconds
                     )
-                    if force_full_scan:
-                        frame_h, frame_w = roi_frame.shape[:2]
-                        bboxes = [(0, 0, frame_w, frame_h)]
-                    elif not bboxes:
-                        status = self.status()
-                        self._update_status(
-                            frames_processed=status["frames_processed"] + 1,
-                            last_frame_at=utc_now()
-                        )
-                        next_inference = now + interval
-                        continue
-                        
-                    merged_bboxes = []
-                    margin = 20
-                    for box in sorted(bboxes, key=lambda b: b[0]):
-                        x, y, w, h = box
-                        x1, y1, x2, y2 = x, y, x + w, y + h
-                        matched = False
-                        for i, mbox in enumerate(merged_bboxes):
-                            mx1, my1, mx2, my2 = mbox
-                            if not (x2 < mx1 - margin or x1 > mx2 + margin or y2 < my1 - margin or y1 > my2 + margin):
-                                merged_bboxes[i] = (min(x1, mx1), min(y1, my1), max(x2, mx2), max(y2, my2))
-                                matched = True
-                                break
-                        if not matched:
-                            merged_bboxes.append((x1, y1, x2, y2))
-                            
-                    frame_h, frame_w = roi_frame.shape[:2]
-                    
-                    for mb in merged_bboxes:
+
+                    # Có hộp xe thì cắt theo xe và BỎ HẲN quét toàn khung: bộ dò
+                    # xe đã nhìn cả khung ở mỗi lượt rồi, còn đưa nguyên khung
+                    # vào bộ dò biển 384x384 chỉ làm biển co lại (xem
+                    # _vehicle_crop_boxes). Dò chuyển động vẫn chạy để giữ mô
+                    # hình nền MOG2 đúng nhịp cho lúc phải lùi về đường cũ.
+                    if vehicle_boxes:
+                        crop_boxes = vehicle_boxes
+                        force_full_scan = False
+                    else:
+                        if force_full_scan:
+                            bboxes = [(0, 0, roi_frame.shape[1], roi_frame.shape[0])]
+                        elif not bboxes:
+                            status = self.status()
+                            self._update_status(
+                                frames_processed=status["frames_processed"] + 1,
+                                last_frame_at=utc_now()
+                            )
+                            next_inference = now + interval
+                            continue
+
+                        merged_bboxes = []
+                        margin = 20
+                        for box in sorted(bboxes, key=lambda b: b[0]):
+                            x, y, w, h = box
+                            x1, y1, x2, y2 = x, y, x + w, y + h
+                            matched = False
+                            for i, mbox in enumerate(merged_bboxes):
+                                mx1, my1, mx2, my2 = mbox
+                                if not (x2 < mx1 - margin or x1 > mx2 + margin or y2 < my1 - margin or y1 > my2 + margin):
+                                    merged_bboxes[i] = (min(x1, mx1), min(y1, my1), max(x2, mx2), max(y2, my2))
+                                    matched = True
+                                    break
+                            if not matched:
+                                merged_bboxes.append((x1, y1, x2, y2))
+
+                        roi_h, roi_w = roi_frame.shape[:2]
+                        # Đưa về toạ độ khung ĐẦY ĐỦ để hai đường đi dùng chung
+                        # một chỗ cắt và một cách tính offset.
+                        crop_boxes = []
+                        for mb in merged_bboxes:
+                            ex1, ey1, ex2, ey2 = self._expand_motion_box(
+                                mb, roi_w, roi_h
+                            )
+                            crop_boxes.append(
+                                (ex1, roi_y + ey1, ex2, roi_y + ey2)
+                            )
+
+                    for cx1, cy1, cx2, cy2 in crop_boxes:
                         if self._queue.full():
                             self.drops_counter.tick()
                             break
 
-                        cx1, cy1, cx2, cy2 = self._expand_motion_box(
-                            mb,
-                            frame_w,
-                            frame_h,
-                        )
-                        
-                        crop = np.ascontiguousarray(roi_frame[cy1:cy2, cx1:cx2])
+                        crop = np.ascontiguousarray(frame[cy1:cy2, cx1:cx2])
                         
                         if crop.shape[0] < 40 or crop.shape[1] < 40:
                             continue
@@ -2137,8 +2217,10 @@ class RecognitionWorker:
                             "full_frame_path": str(full_path),
                             "roi_frame_path": str(roi_path),
                             "json_path": str(json_path),
+                            # crop_boxes đã ở toạ độ khung đầy đủ nên offset lấy
+                            # thẳng, KHÔNG cộng roi_y thêm lần nữa.
                             "roi_x_offset": int(cx1),
-                            "roi_y_offset": int(roi_y + cy1),
+                            "roi_y_offset": int(cy1),
                             "thumbnail": thumb_b64
                         }
                         # Hàng đợi còn ngắn thì chuyền thẳng khung trong bộ nhớ.

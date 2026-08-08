@@ -2,12 +2,17 @@ services:
   go2rtc:
     image: alexxit/go2rtc:latest
     restart: unless-stopped
-    # go2rtc chỉ cần chạy trong mạng nội bộ của compose.
     # Backend tự đăng ký camera vào go2rtc qua API, không cần file cấu hình.
-    # Mở cổng dưới đây nếu muốn vào giao diện go2rtc để debug:
-    # ports:
-    #   - "1984:1984"   # web UI go2rtc
-    #   - "8554:8554"   # RTSP restream
+    #
+    # Trình phát trên giao diện nối THẲNG vào 1984, KHÔNG qua proxy của backend.
+    # Tiến trình Python đọc khung cho hàng chục camera nên nghẽn GIL; mọi yêu
+    # cầu đi qua nó mất 15-60s, trình duyệt bỏ cuộc trước khi luồng kịp mở.
+    # Chỉ bind 127.0.0.1 để API go2rtc không lộ ra mạng LAN.
+    ports:
+      - "127.0.0.1:1984:1984"       # web UI + API go2rtc (trình phát dùng cổng này)
+      - "127.0.0.1:8555:8555/tcp"   # WebRTC
+      - "127.0.0.1:8555:8555/udp"
+    # RTSP 8554 vẫn chỉ trong mạng nội bộ — backend đọc qua tên service go2rtc.
 
   backend:
     build:
@@ -32,6 +37,14 @@ services:
       # Thiếu nó, ffmpeg giải mã HEVC bằng CPU: ~35% một lõi CHO MỖI camera,
       # nên 8 lõi chỉ kham nổi khoảng 6 camera.
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility,video"
+      # Nguồn NVR là 2560x1440. Mặc định 1280 vứt đi một nửa độ phân giải
+      # TRƯỚC khi đọc biển: đo 80 biển đọc được thì trung vị chỉ 63px ngang,
+      # 57/80 hẹp hơn 90px — tức đang chạy sát đáy khả năng của OCR, xe nào
+      # xa hơn vài mét là trượt. Dò chuyển động vẫn ở 480 và nhận diện xe vẫn
+      # ở 640 nên CPU gần như không đổi; giá phải trả là RAM mỗi khung
+      # (1920x1080x3 = 6,2MB so với 2,7MB) và băng thông PCIe khi tải khung
+      # từ GPU về.
+      AI_CAPTURE_WIDTH: "1920"
     # Ví dụ ghi đè cấu hình khác (xem app/config.py):
     #   APP_TIMEZONE: Asia/Bangkok
     #   AI_FPS: "2.0"
