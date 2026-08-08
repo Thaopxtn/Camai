@@ -89,4 +89,8 @@ class RecognitionWorkerTest(TestCase):
 
             fps = worker.status()["fps"]
 
-            self.assertEqual(fps, {"ai": 0.0, "cam": 0.0, "drops": 0.0})
+            # vehicle_skips: số khung bỏ qua vì hàng đợi nhận diện xe quá tải.
+            self.assertEqual(
+                fps,
+                {"ai": 0.0, "cam": 0.0, "drops": 0.0, "vehicle_skips": 0.0},
+            )

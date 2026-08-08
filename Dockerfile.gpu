@@ -34,8 +34,15 @@ RUN python3.12 -m pip install --no-cache-dir \
 RUN python3.12 -m pip install --no-cache-dir -r requirements.txt
 RUN python3.12 -m pip install --no-cache-dir nvidia-cudnn-cu12
 
+# Bộ kiểm thử nạp app/ nên cần đúng torch/onnxruntime/opencv của ảnh này —
+# không chạy được ở môi trường ngoài. Cài luôn vào ảnh để lúc nào cũng đo được;
+# lớp riêng nên sửa mã không phải cài lại.
+COPY requirements-dev.txt .
+RUN python3.12 -m pip install --no-cache-dir -r requirements-dev.txt
+
 COPY app ./app
 COPY tests ./tests
+COPY pytest.ini .
 
 RUN mkdir -p /data/events
 

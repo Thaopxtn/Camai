@@ -145,15 +145,23 @@ class UltralyticsVehicleDetectorTest(TestCase):
             "_create_model",
             side_effect=FileNotFoundError("missing model"),
         ):
-            with self.assertRaises(FileNotFoundError):
+            # Nhận diện xe chạy ở tiến trình riêng nên lỗi phải đi qua ranh giới
+            # tiến trình: nó bị chuyển thành chuỗi rồi ném lại thành RuntimeError,
+            # KHÔNG còn giữ nguyên FileNotFoundError. Điều cần bảo đảm là lỗi
+            # vẫn nổi lên ở lần predict đầu và không bị nuốt mất nội dung.
+            with self.assertRaises(RuntimeError) as raised:
                 detector.predict(np.zeros((32, 32, 3), dtype=np.uint8))
 
+        self.assertIn("missing model", str(raised.exception))
         self.assertIn("missing model", detector.last_error)
 
 
 class VehicleTrackerTest(TestCase):
     def test_track_id_stays_stable_for_moving_vehicle(self) -> None:
-        tracker = VehicleTracker(max_missed_frames=2)
+        # min_hits=1: mặc định là 2 (cần thấy hai lần mới công bố, để chống hộp
+        # ảo). Kiểm thử này đo tính ỔN ĐỊNH của mã bám, nên cho công bố ngay từ
+        # khung đầu để không phải nạp thêm khung mồi làm loãng ý định.
+        tracker = VehicleTracker(max_missed_frames=2, min_hits=1)
 
         first = tracker.update(
             [_detection((100, 100, 200, 220))],
@@ -172,7 +180,13 @@ class VehicleTrackerTest(TestCase):
         self.assertFalse(second[0]["predicted"])
 
     def test_track_survives_short_miss_then_expires(self) -> None:
-        tracker = VehicleTracker(max_missed_frames=2)
+        # max_display_missed=2: mặc định là 1, tức hộp dự đoán chỉ được công bố
+        # qua ĐÚNG một khung mất dấu. Kiểm thử này đo việc track sống qua vài
+        # khung mất dấu rồi mới hết hạn, nên phải cho công bố đủ hai khung mới
+        # thấy được điều đó.
+        tracker = VehicleTracker(
+            max_missed_frames=2, min_hits=1, max_display_missed=2
+        )
         tracker.update([_detection((10, 10, 50, 70))], 320, 180)
 
         first_miss = tracker.update([], 320, 180)

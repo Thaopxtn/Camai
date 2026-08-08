@@ -1,0 +1,9 @@
+# Phụ thuộc chỉ dùng để kiểm thử. Tách khỏi requirements.txt để ảnh chạy thật
+# không mang theo, nhưng VẪN được cài trong Dockerfile.gpu vì bộ kiểm thử nạp
+# app/ (torch, onnxruntime, opencv) nên không chạy nổi ngoài container.
+#
+# Bản thân các kiểm thử viết bằng unittest chuẩn thư viện, chạy được mà KHÔNG
+# cần pytest:
+#   python3.12 -m unittest discover -s tests -t .
+# pytest ở đây chỉ để lọc/đặt tên kiểm thử và xem kết quả dễ hơn.
+pytest>=8.3,<9

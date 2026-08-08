@@ -114,7 +114,8 @@ class RecognitionWorkerCaptureTest(TestCase):
         self.assertGreater(int(frame[0, 0, 0]), int(frame[0, 0, 2]))
         command = popen.call_args.args[0]
         self.assertIn("rtsp://go2rtc:8554/cam_test", command)
-        self.assertIn("-timeout", command)
+        # "-stimeout" là tên tuỳ chọn ffmpeg đang dùng cho hết giờ đọc RTSP.
+        self.assertIn("-stimeout", command)
         self.assertNotIn("-rw_timeout", command)
         self.assertEqual(command[command.index("-vf") + 1], "fps=2.5")
         self.assertNotIn("shell", popen.call_args.kwargs)
@@ -155,7 +156,9 @@ class RecognitionWorkerCaptureTest(TestCase):
 
             self.assertEqual(capture.grab_count, 0)
             self.assertEqual(capture.read_count, 3)
-            self.assertEqual(detect.call_count, 3)
+            # Lượt read thứ 3 của _FakeCapture bật cờ dừng, và vòng lặp kiểm tra
+            # cờ đó TRƯỚC khi xử lý khung, nên khung thứ 3 không được nhận diện.
+            self.assertEqual(detect.call_count, 2)
             self.assertEqual(worker.drops_counter.get_fps(), 0)
             self.assertTrue(capture.released)
 
@@ -168,6 +171,10 @@ class RecognitionWorkerCaptureTest(TestCase):
                 ai_resume_queue=False,
                 ai_reconnect_seconds=1,
                 vehicle_track_max_missed_frames=3,
+                # Mặc định là 2 (thấy hai lần mới công bố, chống hộp ảo). Kiểm
+                # thử này đo mã bám có GIỮ NGUYÊN qua các khung hay không, nên
+                # cho công bố ngay từ khung đầu.
+                vehicle_track_min_hits=1,
             )
             processor = SimpleNamespace(engine=_FakeEngine())
             camera = CameraRecord(
@@ -221,6 +228,11 @@ class RecognitionWorkerCaptureTest(TestCase):
                 ai_resume_queue=False,
                 ai_reconnect_seconds=1,
                 vehicle_track_max_missed_frames=3,
+                vehicle_track_min_hits=1,
+                # Kiểm thử này khẳng định hộp dự đoán còn được công bố qua CẢ BA
+                # khung mất dấu; mặc định chỉ cho một khung nên phải nới ra đúng
+                # bằng số khung đang kiểm.
+                vehicle_track_max_display_missed=3,
             )
             processor = SimpleNamespace(engine=_FakeEngine())
             camera = CameraRecord(
