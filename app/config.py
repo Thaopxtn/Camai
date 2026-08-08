@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     ai_full_scan_interval_seconds: float = Field(default=2.0, ge=0.5, le=60.0)
     ai_motion_min_area_ratio: float = Field(default=0.001, ge=0.0, le=0.1)
     ai_min_ocr_confidence: float = Field(default=0.62, ge=0.0, le=1.0)
+    # Chỉ nhận chuỗi đúng định dạng biển Việt Nam (2 số mã tỉnh + 1-2 chữ +
+    # 4-6 số). Đối chiếu 15.359 bản ghi đã lưu: luật lỏng trước đây cho lọt
+    # 32% chuỗi KHÔNG phải biển Việt Nam, phần lớn mở đầu bằng chữ cái. Đặt
+    # False nếu cần đọc biển nước ngoài — đổi lại rác sẽ quay lại.
+    ai_vietnam_plates_only: bool = True
     ai_min_detection_confidence: float = Field(default=0.35, ge=0.0, le=1.0)
     ai_event_cooldown_seconds: int = Field(default=12, ge=1, le=3600)
     ai_track_timeout_seconds: float = Field(default=1.5, ge=0.5, le=30.0)

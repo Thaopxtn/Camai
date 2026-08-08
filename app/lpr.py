@@ -37,12 +37,14 @@ class LprEngine:
         detector_threshold: float = 0.35,
         cpu_threads: int = 2,
         device: str = "auto",
+        vietnam_only: bool = True,
     ) -> None:
         if device not in {"auto", "cpu", "cuda"}:
             raise ValueError("device must be auto, cpu, or cuda")
         self.detector_threshold = detector_threshold
         self.cpu_threads = cpu_threads
         self.device = device
+        self.vietnam_only = vietnam_only
         self._model: Any | None = None
         self._lock = threading.Lock()
         self._predict_condition = threading.Condition()
@@ -192,7 +194,7 @@ class LprEngine:
                 ocr_confidence = float(raw_confidence or 0.0)
 
             plate = normalize_plate(ocr.text)
-            if not is_plausible_plate(plate):
+            if not is_plausible_plate(plate, vietnam_only=self.vietnam_only):
                 continue
 
             detection = result.detection

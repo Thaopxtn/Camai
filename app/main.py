@@ -65,6 +65,7 @@ LPR_KWARGS = {
     "detector_threshold": settings.ai_min_detection_confidence,
     "cpu_threads": settings.ai_cpu_threads,
     "device": settings.ai_device,
+    "vietnam_only": settings.ai_vietnam_plates_only,
 }
 
 VEHICLE_DETECTOR_KWARGS = {
