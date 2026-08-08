@@ -41,7 +41,15 @@ const state = {
   heroId: null,
   rotate: true,
   ticker: true,
+  onlyAi: false,
+  sort: "ten",
+  showRoi: false,
 };
+
+// Vùng nhận diện mặc định khi camera chưa đặt riêng: nửa dưới khung hình.
+// Phải khớp với RecognitionWorker.DEFAULT_ROI_POINTS ở app/worker.py — lệch
+// nhau thì người trực thấy một vùng còn máy đọc theo vùng khác.
+const DEFAULT_ROI = [[0, 0.5], [1, 0.5], [1, 1], [0, 1]];
 
 const tiles = new Map();      // cameraId -> <article.tile>
 const sockets = new Map();    // cameraId -> {ws, motion, raf, ...}
@@ -58,6 +66,9 @@ const els = {
   rotateButton: document.getElementById("rotate-button"),
   rotateLabel: document.getElementById("rotate-label"),
   tickerButton: document.getElementById("ticker-button"),
+  onlyAiButton: document.getElementById("only-ai-button"),
+  roiButton: document.getElementById("roi-button"),
+  sortSelect: document.getElementById("sort-select"),
   fullscreenButton: document.getElementById("fullscreen-button"),
   helpButton: document.getElementById("help-button"),
   shortcuts: document.getElementById("shortcuts"),
@@ -89,6 +100,9 @@ function loadSettings() {
     if (typeof saved.rotate === "boolean") state.rotate = saved.rotate;
     if (typeof saved.ticker === "boolean") state.ticker = saved.ticker;
     if (typeof saved.heroId === "string") state.heroId = saved.heroId;
+    if (typeof saved.onlyAi === "boolean") state.onlyAi = saved.onlyAi;
+    if (typeof saved.showRoi === "boolean") state.showRoi = saved.showRoi;
+    if (typeof saved.sort === "string") state.sort = saved.sort;
   } catch (error) {
     /* cấu hình hỏng thì dùng mặc định */
   }
@@ -101,6 +115,9 @@ function saveSettings() {
       rotate: state.rotate,
       ticker: state.ticker,
       heroId: state.heroId,
+      onlyAi: state.onlyAi,
+      showRoi: state.showRoi,
+      sort: state.sort,
     }));
   } catch (error) {
     /* chế độ riêng tư chặn localStorage — bỏ qua */
@@ -139,9 +156,41 @@ document.addEventListener("visibilitychange", () => {
 
 // Camera ưu tiên GIỮ NGUYÊN ở ô lớn qua mọi trang; chỉ các ô nhỏ mới xoay vòng.
 // Người trực ghim một nút giao thông rồi để phần còn lại tự chạy.
+/** Thứ hạng dùng để sắp xếp theo trạng thái: nhỏ hơn = cần chú ý hơn. */
+function troubleRank(camera) {
+  const status = state.health[camera.id];
+  if (!status) return 3;
+  if (!status.enabled) return 4;
+  if (!status.running || !status.stream_connected) return 0;
+  if (status.last_error || Number(status.fps?.cam || 0) < 1) return 1;
+  return 2;
+}
+
+/** Danh sách camera SAU khi lọc và sắp xếp — mọi thứ phân trang đi qua đây. */
+function orderedCameras() {
+  const list = state.onlyAi
+    ? state.cameras.filter((camera) => camera.enabled !== false)
+    : state.cameras.slice();
+
+  const byName = (a, b) => a.name.localeCompare(b.name, "vi");
+  if (state.sort === "vitri") {
+    list.sort((a, b) => (a.location || "").localeCompare(b.location || "", "vi") || byName(a, b));
+  } else if (state.sort === "loi") {
+    // Camera hỏng lên đầu: người trực cần thấy chỗ mất hình trước tiên.
+    list.sort((a, b) => troubleRank(a) - troubleRank(b) || byName(a, b));
+  } else if (state.sort === "xe") {
+    const tracked = (c) => Number(state.health[c.id]?.tracked_vehicles || 0);
+    list.sort((a, b) => tracked(b) - tracked(a) || byName(a, b));
+  } else {
+    list.sort(byName);
+  }
+  return list;
+}
+
 function heroCamera() {
-  if (!state.cameras.length) return null;
-  return state.cameras.find((cam) => cam.id === state.heroId) || state.cameras[0];
+  const list = orderedCameras();
+  if (!list.length) return null;
+  return list.find((cam) => cam.id === state.heroId) || list[0];
 }
 
 function pageSize() {
@@ -151,9 +200,9 @@ function pageSize() {
 
 function pagedCameras() {
   const layout = layoutOf();
-  if (layout.kind !== "spot") return state.cameras;
+  if (layout.kind !== "spot") return orderedCameras();
   const hero = heroCamera();
-  return state.cameras.filter((cam) => cam.id !== hero?.id);
+  return orderedCameras().filter((cam) => cam.id !== hero?.id);
 }
 
 function pageCount() {
@@ -187,6 +236,16 @@ function buildTile(camera) {
   frame.dataset.src =
     `${GO2RTC_ORIGIN}/stream.html?src=${encodeURIComponent(camera.id)}&mode=webrtc,mse`;
   tile.appendChild(frame);
+
+  // Vùng nhận diện vẽ bằng SVG kéo giãn theo ô: nó chỉ để người trực THẤY
+  // phạm vi máy đang đọc, không cần chính xác tới pixel như khung bám xe.
+  const roi = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  roi.setAttribute("class", "tile-roi");
+  roi.setAttribute("viewBox", "0 0 100 100");
+  roi.setAttribute("preserveAspectRatio", "none");
+  const shape = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+  roi.appendChild(shape);
+  tile.appendChild(roi);
 
   const overlay = document.createElement("div");
   overlay.className = "tile-overlay";
@@ -475,6 +534,7 @@ function render() {
 
     // Số thứ tự là VỊ TRÍ TRÊN TƯỜNG, khớp với phím 1-9 để gọi lên ô ưu tiên.
     tile.querySelector(".tile-index").textContent = String(index + 1).padStart(2, "0");
+    drawTileRoi(tile, camera);
     mount(camera.id);
   });
 
@@ -486,6 +546,25 @@ function render() {
   renderPager(pages);
   applyHealth();
   restartRotation();
+}
+
+function drawTileRoi(tile, camera) {
+  const svg = tile.querySelector(".tile-roi");
+  if (!svg) return;
+  svg.hidden = !state.showRoi;
+  if (!state.showRoi) return;
+  const points =
+    Array.isArray(camera.roi_polygon) && camera.roi_polygon.length >= 3
+      ? camera.roi_polygon
+      : DEFAULT_ROI;
+  const riêng = points !== DEFAULT_ROI;
+  svg.classList.toggle("is-default", !riêng);
+  svg
+    .querySelector("polygon")
+    .setAttribute(
+      "points",
+      points.map(([x, y]) => `${x * 100},${y * 100}`).join(" "),
+    );
 }
 
 function renderPager(pages) {
@@ -621,6 +700,29 @@ function setTicker(value) {
   saveSettings();
 }
 
+function setOnlyAi(value) {
+  state.onlyAi = value;
+  els.onlyAiButton.setAttribute("aria-pressed", String(value));
+  state.page = 0;
+  saveSettings();
+  render();
+}
+
+function setShowRoi(value) {
+  state.showRoi = value;
+  els.roiButton.setAttribute("aria-pressed", String(value));
+  saveSettings();
+  render();
+}
+
+function setSort(value) {
+  state.sort = value;
+  els.sortSelect.value = value;
+  state.page = 0;
+  saveSettings();
+  render();
+}
+
 function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   else document.documentElement.requestFullscreen().catch(() => {});
@@ -724,6 +826,9 @@ LAYOUTS.forEach((layout) => {
 
 els.rotateButton.addEventListener("click", () => setRotate(!state.rotate));
 els.tickerButton.addEventListener("click", () => setTicker(!state.ticker));
+els.onlyAiButton.addEventListener("click", () => setOnlyAi(!state.onlyAi));
+els.roiButton.addEventListener("click", () => setShowRoi(!state.showRoi));
+els.sortSelect.addEventListener("change", () => setSort(els.sortSelect.value));
 els.fullscreenButton.addEventListener("click", toggleFullscreen);
 els.helpButton.addEventListener("click", () => { els.shortcuts.hidden = false; });
 els.shortcuts.addEventListener("click", () => { els.shortcuts.hidden = true; });
@@ -741,6 +846,8 @@ document.addEventListener("keydown", (event) => {
   const lower = key.toLowerCase();
   if (lower === "f") { toggleFullscreen(); return; }
   if (lower === "t") { setTicker(!state.ticker); return; }
+  if (lower === "a") { setOnlyAi(!state.onlyAi); return; }
+  if (lower === "r") { setShowRoi(!state.showRoi); return; }
   if (lower === "l") {
     const index = LAYOUTS.findIndex((item) => item.key === state.layoutKey);
     setLayout(LAYOUTS[(index + 1) % LAYOUTS.length].key);
@@ -774,6 +881,9 @@ loadSettings();
 syncLayoutButtons();
 setRotate(state.rotate);
 setTicker(state.ticker);
+els.onlyAiButton.setAttribute("aria-pressed", String(state.onlyAi));
+els.roiButton.setAttribute("aria-pressed", String(state.showRoi));
+els.sortSelect.value = state.sort;
 tickClock();
 window.setInterval(tickClock, 1000);
 

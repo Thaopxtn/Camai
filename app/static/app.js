@@ -5,8 +5,73 @@ const state = {
   pollTimer: null,
   trackingSockets: new Map(),
   cameras: [],
+  health: {},
+  onlyAi: false,
+  sort: "ten",
+  showRoi: false,
 };
 const TRACKING_MAX_SOURCE_AGE_SECONDS = 0.75;
+
+// Vùng nhận diện mặc định khi camera chưa đặt riêng: nửa dưới khung hình.
+// Phải khớp với RecognitionWorker.DEFAULT_ROI_POINTS ở app/worker.py — lệch
+// nhau thì người xem thấy một vùng còn máy đọc theo vùng khác.
+const DEFAULT_ROI = [[0, 0.5], [1, 0.5], [1, 1], [0, 1]];
+
+function loadViewPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("camai-live-view") || "{}");
+    if (typeof saved.onlyAi === "boolean") state.onlyAi = saved.onlyAi;
+    if (typeof saved.showRoi === "boolean") state.showRoi = saved.showRoi;
+    if (typeof saved.sort === "string") state.sort = saved.sort;
+  } catch (error) { /* cấu hình hỏng thì dùng mặc định */ }
+}
+
+function saveViewPrefs() {
+  try {
+    localStorage.setItem("camai-live-view", JSON.stringify({
+      onlyAi: state.onlyAi, showRoi: state.showRoi, sort: state.sort,
+    }));
+  } catch (error) { /* chế độ riêng tư chặn localStorage */ }
+}
+
+/** Thứ hạng sắp xếp theo trạng thái: nhỏ hơn = cần chú ý hơn. */
+function troubleRank(camera) {
+  const status = state.health[camera.id];
+  if (!status) return 3;
+  if (!status.enabled) return 4;
+  if (!status.running || !status.stream_connected) return 0;
+  if (status.last_error || Number(status.fps?.cam || 0) < 1) return 1;
+  return 2;
+}
+
+function orderedCameras() {
+  const list = state.onlyAi
+    ? state.cameras.filter((camera) => camera.enabled !== false)
+    : state.cameras.slice();
+  const byName = (a, b) => a.name.localeCompare(b.name, "vi");
+  if (state.sort === "vitri") {
+    list.sort((a, b) => (a.location || "").localeCompare(b.location || "", "vi") || byName(a, b));
+  } else if (state.sort === "loi") {
+    list.sort((a, b) => troubleRank(a) - troubleRank(b) || byName(a, b));
+  } else if (state.sort === "xe") {
+    const tracked = (c) => Number(state.health[c.id]?.tracked_vehicles || 0);
+    list.sort((a, b) => tracked(b) - tracked(a) || byName(a, b));
+  } else {
+    list.sort(byName);
+  }
+  return list;
+}
+
+function roiPolygonMarkup(camera) {
+  const points =
+    Array.isArray(camera.roi_polygon) && camera.roi_polygon.length >= 3
+      ? camera.roi_polygon
+      : DEFAULT_ROI;
+  const isDefault = points === DEFAULT_ROI;
+  const pairs = points.map(([x, y]) => `${x * 100},${y * 100}`).join(" ");
+  return `<svg class="tile-roi ${isDefault ? "is-default" : ""}" viewBox="0 0 100 100"
+    preserveAspectRatio="none" ${state.showRoi ? "" : "hidden"}><polygon points="${pairs}" /></svg>`;
+}
 
 
 const elements = {
@@ -226,6 +291,8 @@ async function loadStats() {
   elements.todayStat.textContent = Number(stats.today).toLocaleString("vi-VN");
   elements.uniqueStat.textContent = Number(stats.unique_plates).toLocaleString("vi-VN");
   elements.totalStat.textContent = Number(stats.total).toLocaleString("vi-VN");
+  // Giữ lại để sắp xếp theo trạng thái/số xe mà không phải gọi thêm API.
+  state.health = stats.recognition || {};
   renderRecognition(stats.recognition, health.go2rtc_online);
 }
 
@@ -572,7 +639,8 @@ async function loadCameras() {
   });
   elements.cameraFilter.value = prevVal;
 
-  elements.camerasContainer.innerHTML = state.cameras.map(cam => {
+  const shown = orderedCameras();
+  elements.camerasContainer.innerHTML = shown.map(cam => {
     const isFile = cam.source_type === 'file';
     let videoStage = '';
     
@@ -607,6 +675,7 @@ async function loadCameras() {
         </div>
         <div class="video-stage">
           ${videoStage}
+          ${roiPolygonMarkup(cam)}
           <div class="tracking-container" id="tracking-${escapeHtml(cam.id)}" aria-hidden="true">
             <div class="tracking-summary is-idle">Đang chờ dữ liệu AI</div>
           </div>
@@ -616,6 +685,8 @@ async function loadCameras() {
   }).join("");
   observeLiveStreams();
   startTrackingSockets();
+  const empty = document.querySelector("#cameras-empty");
+  if (empty) empty.hidden = shown.length > 0;
 }
 
 async function refreshAll(showMessage = false) {
@@ -772,6 +843,41 @@ async function loadNvrOptions() {
 }
 
 loadNvrOptions();
+
+const onlyAiBtn = document.querySelector("#only-ai-btn");
+if (onlyAiBtn)
+  onlyAiBtn.addEventListener("click", () => {
+    state.onlyAi = !state.onlyAi;
+    onlyAiBtn.setAttribute("aria-pressed", String(state.onlyAi));
+    saveViewPrefs();
+    loadCameras().catch((error) => showToast(error.message, true));
+  });
+
+const showRoiBtn = document.querySelector("#show-roi-btn");
+if (showRoiBtn)
+  showRoiBtn.addEventListener("click", () => {
+    state.showRoi = !state.showRoi;
+    showRoiBtn.setAttribute("aria-pressed", String(state.showRoi));
+    saveViewPrefs();
+    // Chỉ ẩn/hiện lớp phủ, KHÔNG vẽ lại danh sách: vẽ lại thay mới iframe nên
+    // mọi luồng video sẽ nháy một lượt.
+    document.querySelectorAll(".tile-roi").forEach((svg) => {
+      svg.hidden = !state.showRoi;
+    });
+  });
+
+const cameraSortSelect = document.querySelector("#camera-sort");
+if (cameraSortSelect)
+  cameraSortSelect.addEventListener("change", () => {
+    state.sort = cameraSortSelect.value;
+    saveViewPrefs();
+    loadCameras().catch((error) => showToast(error.message, true));
+  });
+
+loadViewPrefs();
+if (onlyAiBtn) onlyAiBtn.setAttribute("aria-pressed", String(state.onlyAi));
+if (showRoiBtn) showRoiBtn.setAttribute("aria-pressed", String(state.showRoi));
+if (cameraSortSelect) cameraSortSelect.value = state.sort;
 
 elements.cameraForm.addEventListener("submit", async (e) => {
   e.preventDefault();

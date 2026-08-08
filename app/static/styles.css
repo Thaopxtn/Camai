@@ -361,6 +361,25 @@ h1, h2, h3, p { margin-top: 0; }
 .map-empty span { color: var(--muted); font-size: 12px; max-width: 46ch; line-height: 1.6; }
 .map-note { margin: 12px 0 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
 
+/* Nút lọc/sắp xếp ở đầu danh sách camera */
+.view-toggle { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.05); color: var(--muted); font-size: 13px; font-weight: 650; cursor: pointer; transition: .18s; }
+.view-toggle svg { width: 16px; }
+.view-toggle:hover { color: var(--text); border-color: rgba(96,165,250,.5); }
+.view-toggle[aria-pressed="true"] { color: #dbeafe; border-color: rgba(96,165,250,.6); background: rgba(59,130,246,.18); }
+.view-select { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.05); color: var(--muted); font-size: 12px; font-weight: 650; }
+.view-select select { height: 28px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; cursor: pointer; outline: none; }
+.view-select select option { background: var(--panel); color: var(--text); }
+.cameras-empty { margin: 18px 0 0; padding: 20px; border: 1px dashed var(--line); border-radius: var(--radius); color: var(--muted); font-size: 13px; text-align: center; }
+.cameras-empty[hidden] { display: none; }
+
+/* Phạm vi nhận diện vẽ đè lên ô video. Kéo giãn theo ô vì đây là chỉ báo trực
+   quan cho người trực, không phải phép đo như khung bám xe. */
+.tile-roi { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; pointer-events: none; }
+.tile-roi[hidden] { display: none; }
+.tile-roi polygon { fill: rgba(34,211,238,.10); stroke: var(--cyan); stroke-width: .6; vector-effect: non-scaling-stroke; }
+/* Vùng mặc định (nửa dưới) vẽ nét đứt vàng để phân biệt với vùng tự vẽ. */
+.tile-roi.is-default polygon { fill: rgba(247,185,85,.08); stroke: var(--amber); stroke-dasharray: 6 4; }
+
 /* Vẽ vùng nhận diện */
 .roi-modal { width: 920px; max-width: 95vw; }
 .roi-stage { position: relative; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #050d18; line-height: 0; }

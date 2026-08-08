@@ -95,7 +95,24 @@
           <div class="cameras-wrapper" style="display: flex; flex-direction: column; gap: 16px;">
             <div class="header" style="display: flex; justify-content: space-between; align-items: center; padding-left: 10px;">
               <h2 style="margin: 0; font-size: 20px;">Danh sách Camera</h2>
-              <div style="display: flex; gap: 12px;">
+              <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+                <button class="view-toggle" id="only-ai-btn" type="button" aria-pressed="false" title="Chỉ hiện camera đang bật AI">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7.5v5c0 4.6 3.8 8.4 9 8.5 5.2-.1 9-3.9 9-8.5v-5L12 3Zm-1 12-3-3 1.4-1.4L11 12.2l4.6-4.6L17 9l-6 6Z" /></svg>
+                  Chỉ AI
+                </button>
+                <button class="view-toggle" id="show-roi-btn" type="button" aria-pressed="false" title="Hiện phạm vi nhận diện trên từng camera">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h4V3H3a2 2 0 0 0-2 2v4h2V5Zm14-2v2h4v4h2V5a2 2 0 0 0-2-2h-4ZM3 15H1v4a2 2 0 0 0 2 2h4v-2H3v-4Zm18 4h-4v2h4a2 2 0 0 0 2-2v-4h-2v4ZM7 9h10v6H7V9Z" /></svg>
+                  Vùng AI
+                </button>
+                <label class="view-select" title="Thứ tự sắp xếp camera">
+                  <span>Sắp xếp</span>
+                  <select id="camera-sort">
+                    <option value="ten">Tên</option>
+                    <option value="vitri">Vị trí</option>
+                    <option value="loi">Mất luồng trước</option>
+                    <option value="xe">Nhiều xe nhất</option>
+                  </select>
+                </label>
                 <a class="secondary-button" href="/nvr" style="padding: 8px 16px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.05); color: white; cursor: pointer; display: flex; align-items: center; gap: 8px; text-decoration: none; font-size: 13px;">
                   <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
                   Quản lý NVR
@@ -113,6 +130,9 @@
             <div id="cameras-container" class="cameras-container">
               <!-- Dynamically populated from /api/cameras -->
             </div>
+            <p id="cameras-empty" class="cameras-empty" hidden>
+              Không có camera nào khớp bộ lọc. Bỏ <strong>Chỉ AI</strong> để xem tất cả.
+            </p>
           </div>
 
           <aside class="panel ai-panel" style="display: flex; flex-direction: column;">
