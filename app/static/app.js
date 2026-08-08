@@ -12,10 +12,11 @@ const state = {
 };
 const TRACKING_MAX_SOURCE_AGE_SECONDS = 0.75;
 
-// Vùng nhận diện mặc định khi camera chưa đặt riêng: nửa dưới khung hình.
-// Phải khớp với RecognitionWorker.DEFAULT_ROI_POINTS ở app/worker.py — lệch
-// nhau thì người xem thấy một vùng còn máy đọc theo vùng khác.
-const DEFAULT_ROI = [[0, 0.5], [1, 0.5], [1, 1], [0, 1]];
+// Vùng nhận diện mặc định khi camera chưa đặt riêng: 60% dưới khung hình.
+// Phải khớp với RecognitionWorker.DEFAULT_ROI_POINTS ở app/worker.py (lý do
+// chọn 0,4 ghi ở đó) — lệch nhau thì người xem thấy một vùng còn máy đọc theo
+// vùng khác, tức là chỉ báo nói dối.
+const DEFAULT_ROI = [[0, 0.4], [1, 0.4], [1, 1], [0, 1]];
 
 function loadViewPrefs() {
   try {

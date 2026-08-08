@@ -148,7 +148,7 @@ function cameraRow(c) {
     <td><span class="ai-tag ${on ? "on" : "off"}">${on ? "Bật" : "Tắt"}</span></td>
     <td style="white-space: nowrap;">
       <button type="button" data-act="roi-cam" data-id="${c.id}" title="${
-        hasRoi ? "Vùng nhận diện riêng — bấm để sửa" : "Đang dùng mặc định nửa dưới khung hình"
+        hasRoi ? "Vùng nhận diện riêng — bấm để sửa" : "Đang dùng vùng mặc định (60% dưới khung hình)"
       }">Vùng${hasRoi ? " ✓" : ""}</button>
       <button type="button" data-act="map-cam" data-id="${c.id}" ${hasPin ? "" : "disabled"} title="${hasPin ? "Xem trên bản đồ" : "Chưa có toạ độ — bấm Sửa để thêm"}">Bản đồ</button>
       <button type="button" data-act="edit-cam" data-id="${c.id}">Sửa</button>
@@ -503,7 +503,7 @@ if (openMapBtn)
 /* ---------- Vẽ vùng nhận diện ----------
    Toạ độ lưu theo TỈ LỆ 0-1 của khung hình, không theo pixel: camera đổi độ
    phân giải hay đường ống đổi bề ngang chụp thì vùng vẫn đúng chỗ. */
-const DEFAULT_ROI = [[0, 0.5], [1, 0.5], [1, 1], [0, 1]];
+const DEFAULT_ROI = [[0, 0.4], [1, 0.4], [1, 1], [0, 1]];
 const roiState = { cameraId: null, points: [], ratio: 9 / 16 };
 
 function openRoiEditor(cameraId) {
@@ -592,7 +592,7 @@ function drawRoi() {
   const note = document.querySelector("#roi-note");
   if (dùngMặcĐịnh) {
     note.innerHTML =
-      "Đang dùng <strong>vùng mặc định: nửa dưới khung hình</strong> — nơi xe ở gần camera nhất nên biển to và rõ nhất. Bấm lên ảnh để vẽ vùng riêng.";
+      "Đang dùng <strong>vùng mặc định: 60% dưới khung hình</strong> — đo được biển chỉ đủ to để đọc từ khoảng 40% tính từ mép trên xuống. Bấm lên ảnh để vẽ vùng riêng.";
   } else if (roiState.points.length < 3) {
     note.innerHTML = `Đã đặt <strong>${roiState.points.length}</strong> đỉnh. Cần ít nhất <strong>3</strong> đỉnh mới lưu được.`;
   } else {
@@ -649,7 +649,7 @@ async function saveRoi(points) {
     showToast(
       points.length
         ? `Đã lưu vùng ${points.length} đỉnh, camera đang khởi động lại để áp dụng.`
-        : "Đã về vùng mặc định (nửa dưới khung hình).",
+        : "Đã về vùng mặc định (60% dưới khung hình).",
     );
     document.querySelector("#roi-modal").close();
     await loadNvrs();

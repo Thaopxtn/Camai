@@ -1225,10 +1225,21 @@ class RecognitionWorker:
         }
         return objects
 
-    # Nửa DƯỚI khung hình: đó là nơi xe ở gần camera nhất nên biển to và rõ
-    # nhất. Nửa trên thường là xe ở xa (biển vài chục pixel, đọc không nổi),
-    # cộng trời/nhà cửa — xử lý vùng đó chỉ tốn công cho kết quả bỏ đi.
-    DEFAULT_ROI_POINTS = ((0.0, 0.5), (1.0, 0.5), (1.0, 1.0), (0.0, 1.0))
+    # 60% DƯỚI khung hình. Phối cảnh làm đường xa thu nhỏ, nên mỗi khung có một
+    # đường ranh giới nằm ngang: dưới nó biển đủ to để đọc, trên nó thì vĩnh
+    # viễn không. Đo 3.100 lượt bám xe trên dàn camera thật, gom theo dải dọc
+    # (bề ngang xe -> biển ước tính khoảng 1/4):
+    #   0-40% từ trên: xe 37-132px  -> biển  9-33px  (dưới ngưỡng đọc ~37px)
+    #   40-50%       : xe 199px     -> biển ~50px    (ĐỌC ĐƯỢC, 1.065 lượt bám)
+    #   50-90%       : xe 191-320px -> biển 48-80px  (chỉ 11 lượt — xe hiếm khi
+    #                                                 xuống tới đây)
+    # Từng cắt ở 0,5 nhưng như thế là hơi cao tay: dải 40-50% chứa PHẦN LỚN xe
+    # đọc được, cắt ngay giữa nó thì mất một phần. Hạ xuống 0,4 ôm trọn dải đó
+    # mà vẫn loại hết phần trên vô dụng.
+    #
+    # Đây chỉ là mức an toàn cho camera chưa ai khảo sát. Vẽ vùng riêng cho
+    # từng camera vẫn tốt hơn hẳn vì mỗi góc đặt cho một đường ranh giới khác.
+    DEFAULT_ROI_POINTS = ((0.0, 0.4), (1.0, 0.4), (1.0, 1.0), (0.0, 1.0))
 
     @staticmethod
     def _parse_roi_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
