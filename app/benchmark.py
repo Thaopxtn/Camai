@@ -122,6 +122,8 @@ def benchmark_video(
     ocr_calls = 0
     attempts: dict[int, tuple[int, float]] = {}
     done: set[int] = set()
+    frames_with_vehicles = 0
+    vehicle_detections = 0
     source_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
     frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     sample_stride = max(1, round(source_fps / sample_fps)) if source_fps else 1
@@ -149,8 +151,20 @@ def benchmark_video(
                 )
 
             if mode == "vehicle":
+                detections = detector.predict(frame_bgr)
+                # Đếm theo ngưỡng của BỘ BÁM (0,35), không phải ngưỡng dò
+                # (0,05 — cố tình để rất thấp cho khỏi đứt khung bám). Đếm theo
+                # ngưỡng dò cho ra 2945 "xe" trên 122 khung, tức 24 xe/khung:
+                # con số đó vô nghĩa và làm chỉ số chất lượng thành vô dụng.
+                thuc = [
+                    d for d in detections
+                    if d.score >= settings.vehicle_track_init_confidence
+                ]
+                if thuc:
+                    frames_with_vehicles += 1
+                    vehicle_detections += len(thuc)
                 objects = tracker.update(
-                    detector.predict(frame_bgr),
+                    detections,
                     frame_bgr.shape[1],
                     frame_bgr.shape[0],
                 )
@@ -261,6 +275,78 @@ def benchmark_video(
                 "precision, recall, and miss rate cannot be claimed."
             ),
         },
+        # Bộ dữ liệu vắng xe thì mọi con số bên trên đều vô nghĩa, mà nhìn vào
+        # "0 biển" rất dễ kết luận nhầm là ĐƯỜNG ỐNG hỏng. Đã suýt mắc: một
+        # đoạn 5 phút chỉ có xe ở 2% số khung vì ghi ban đêm ở camera vắng.
+        # Nên báo cáo phải TỰ NÓI RA điều đó thay vì để người đọc tự đoán.
+        "dataset_quality": _dataset_quality(
+            mode,
+            sampled_frames,
+            frames_with_vehicles,
+            vehicle_detections,
+            len(plates),
+            duration_seconds,
+        ),
+    }
+
+
+def _dataset_quality(
+    mode: str,
+    sampled_frames: int,
+    frames_with_vehicles: int,
+    vehicle_detections: int,
+    plates_found: int,
+    duration_seconds: float | None,
+) -> dict[str, Any]:
+    """Nói thẳng bộ dữ liệu có dùng để so sánh được không.
+
+    Vì sao cần: báo cáo "0 biển" mà không kèm bối cảnh rất dễ bị đọc thành
+    "đường ống hỏng". Đã suýt mắc hai lần — một đoạn ghi ban đêm ở camera vắng
+    (2% khung có xe), một đoạn đông xe nhưng chỉ dài 60 giây trong khi camera
+    đó chỉ cho ~0,6 biển/phút.
+    """
+    if mode != "vehicle":
+        return {
+            "usable": None,
+            "reason": (
+                "Chế độ 'whole' không dò xe nên không đánh giá được bộ dữ liệu; "
+                "chạy --mode vehicle để biết đoạn video có xe hay không."
+            ),
+        }
+
+    ratio = frames_with_vehicles / sampled_frames if sampled_frames else 0.0
+    phut = (duration_seconds or 0) / 60
+    du_xe = ratio >= 0.10
+    # Không đủ biển thì không so sánh được hai cấu hình: chênh 0 với 1 biển là
+    # nhiễu, không phải tín hiệu.
+    du_bien = plates_found >= 5
+
+    if not du_xe:
+        reason = (
+            f"CHỈ {ratio:.1%} SỐ KHUNG CÓ XE — quá vắng để kết luận bất cứ điều "
+            "gì. Số biển bằng 0 ở đây KHÔNG có nghĩa là đường ống hỏng. Hãy ghi "
+            "đoạn mẫu ở camera đông xe và vào giờ đông."
+        )
+    elif not du_bien:
+        reason = (
+            f"Có xe ({ratio:.0%} số khung) nhưng chỉ đọc được {plates_found} "
+            f"biển trong {phut:.1f} phút — CHƯA ĐỦ để so sánh giữa các cấu "
+            "hình. Nguyên nhân thường gặp: đoạn quá ngắn so với nhịp ra biển "
+            "của camera, hoặc camera đó cho biển quá nhỏ. Ghi đoạn dài hơn, "
+            "hoặc chọn camera cho biển to hơn."
+        )
+    else:
+        reason = "Đủ xe và đủ biển để so sánh giữa các cấu hình."
+
+    return {
+        "usable": du_xe and du_bien,
+        "sampled_frames": sampled_frames,
+        "frames_with_vehicles": frames_with_vehicles,
+        "vehicle_detections": vehicle_detections,
+        "frames_with_vehicles_ratio": round(ratio, 4),
+        "plates_found": plates_found,
+        "plates_per_minute": round(plates_found / phut, 2) if phut else 0.0,
+        "reason": reason,
     }
 
 
