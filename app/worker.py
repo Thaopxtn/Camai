@@ -1023,6 +1023,10 @@ class RecognitionWorker:
         self._vehicle_previews: dict[int, dict[str, Any]] = {}
         # track_id -> (số lần đã đọc biển, diện tích hộp xe lần đọc gần nhất)
         self._ocr_attempts: dict[int, tuple[int, float]] = {}
+        # Vùng nhận diện theo tỉ lệ 0-1. None = dùng mặc định nửa dưới khung.
+        self._roi_points = self._parse_roi_points(
+            getattr(camera, "roi_polygon", None)
+        )
         self._pending_unrecognized: list[dict[str, Any]] = []
         self._unrecognized = collections.deque(maxlen=24)
         self._stop_event = threading.Event()
@@ -1221,6 +1225,59 @@ class RecognitionWorker:
         }
         return objects
 
+    # Nửa DƯỚI khung hình: đó là nơi xe ở gần camera nhất nên biển to và rõ
+    # nhất. Nửa trên thường là xe ở xa (biển vài chục pixel, đọc không nổi),
+    # cộng trời/nhà cửa — xử lý vùng đó chỉ tốn công cho kết quả bỏ đi.
+    DEFAULT_ROI_POINTS = ((0.0, 0.5), (1.0, 0.5), (1.0, 1.0), (0.0, 1.0))
+
+    @staticmethod
+    def _parse_roi_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
+        if not raw:
+            return None
+        try:
+            points = json.loads(raw) if isinstance(raw, str) else raw
+            parsed = tuple(
+                (float(p[0]), float(p[1])) for p in points if len(p) == 2
+            )
+        except (TypeError, ValueError, json.JSONDecodeError):
+            LOGGER.warning("Vùng nhận diện của camera không đọc được; dùng mặc định")
+            return None
+        return parsed if len(parsed) >= 3 else None
+
+    def roi_points(self) -> tuple[tuple[float, float], ...]:
+        return self._roi_points or self.DEFAULT_ROI_POINTS
+
+    def _roi_bbox(self, width: int, height: int) -> tuple[int, int, int, int]:
+        """Hộp bao của vùng nhận diện, theo pixel của khung hình đầy đủ."""
+        points = self.roi_points()
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        x1 = max(0, min(width - 1, int(min(xs) * width)))
+        y1 = max(0, min(height - 1, int(min(ys) * height)))
+        x2 = max(x1 + 1, min(width, int(round(max(xs) * width))))
+        y2 = max(y1 + 1, min(height, int(round(max(ys) * height))))
+        return x1, y1, x2, y2
+
+    def _point_in_roi(self, x: float, y: float, width: int, height: int) -> bool:
+        """Kiểm tra một điểm có nằm trong vùng không (thuật toán ray casting).
+
+        Dùng hộp bao là chưa đủ khi vùng vẽ theo hình thang ôm lấy làn đường:
+        hộp bao của nó vẫn trùm cả vỉa hè hai bên.
+        """
+        points = self.roi_points()
+        nx = x / max(1, width)
+        ny = y / max(1, height)
+        inside = False
+        count = len(points)
+        for i in range(count):
+            x1, y1 = points[i]
+            x2, y2 = points[(i + 1) % count]
+            if (y1 > ny) != (y2 > ny):
+                cross = x1 + (ny - y1) / (y2 - y1) * (x2 - x1)
+                if nx < cross:
+                    inside = not inside
+        return inside
+
     def _vehicle_crop_boxes(
         self,
         objects: list[dict[str, Any]],
@@ -1275,6 +1332,13 @@ class RecognitionWorker:
                 continue
 
             x1, y1, x2, y2 = (int(v) for v in obj["box"])
+            # Chỉ đọc biển xe NẰM TRONG vùng nhận diện. Đây là chỗ giảm tải
+            # thật: OCR là nút thắt, mỗi xe bị loại là một loạt lượt OCR bỏ đi.
+            # Lấy điểm ĐÁY hộp xe (nơi bánh chạm đường) làm mốc, không lấy tâm:
+            # xe tải cao có tâm nằm trên vạch vùng trong khi nó vẫn ở trong làn.
+            if not self._point_in_roi((x1 + x2) / 2.0, y2, frame_width, frame_height):
+                continue
+
             width = max(1, x2 - x1)
             height = max(1, y2 - y1)
 
@@ -2131,11 +2195,13 @@ class RecognitionWorker:
                         tracked_objects, width, height
                     )
 
-                    # 2. ROI Cropping (discard top portion)
-                    roi_y = int(height * self.settings.ai_roi_y_min_ratio)
-                    if roi_y > 0:
-                        roi_frame = frame[roi_y:, :]
-                    else:
+                    # 2. Cắt theo VÙNG NHẬN DIỆN của camera (mặc định nửa dưới
+                    # khung hình). Dò chuyển động chỉ chạy trong vùng này nên
+                    # bớt được phần lớn pixel của mỗi khung.
+                    roi_x, roi_y, roi_x2, roi_y2 = self._roi_bbox(width, height)
+                    roi_frame = frame[roi_y:roi_y2, roi_x:roi_x2]
+                    if roi_frame.size == 0:
+                        roi_x, roi_y = 0, 0
                         roi_frame = frame
                         
                     # 3. Motion Detection & Cropping
@@ -2235,7 +2301,12 @@ class RecognitionWorker:
                                 mb, roi_w, roi_h
                             )
                             crop_boxes.append(
-                                (ex1, roi_y + ey1, ex2, roi_y + ey2)
+                                (
+                                    roi_x + ex1,
+                                    roi_y + ey1,
+                                    roi_x + ex2,
+                                    roi_y + ey2,
+                                )
                             )
 
                     for cx1, cy1, cx2, cy2 in crop_boxes:

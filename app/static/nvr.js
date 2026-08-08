@@ -120,6 +120,7 @@ function cameraRow(c) {
   const stream = escapeHtml(c.stream_key || c.source_label || "");
   const picked = nvrState.selected.has(c.id);
   const hasPin = Number.isFinite(c.latitude) && Number.isFinite(c.longitude);
+  const hasRoi = Array.isArray(c.roi_polygon) && c.roi_polygon.length >= 3;
   return `<tr class="${picked ? "is-picked" : ""}">
     <td class="pick-cell">
       <input type="checkbox" class="pick-box" data-act="pick" data-id="${c.id}" ${picked ? "checked" : ""}
@@ -146,6 +147,9 @@ function cameraRow(c) {
     <td><span class="cam-state ${state.key}"><i></i>${state.label}</span></td>
     <td><span class="ai-tag ${on ? "on" : "off"}">${on ? "Bật" : "Tắt"}</span></td>
     <td style="white-space: nowrap;">
+      <button type="button" data-act="roi-cam" data-id="${c.id}" title="${
+        hasRoi ? "Vùng nhận diện riêng — bấm để sửa" : "Đang dùng mặc định nửa dưới khung hình"
+      }">Vùng${hasRoi ? " ✓" : ""}</button>
       <button type="button" data-act="map-cam" data-id="${c.id}" ${hasPin ? "" : "disabled"} title="${hasPin ? "Xem trên bản đồ" : "Chưa có toạ độ — bấm Sửa để thêm"}">Bản đồ</button>
       <button type="button" data-act="edit-cam" data-id="${c.id}">Sửa</button>
       <button type="button" data-act="toggle-cam" data-id="${c.id}" data-on="${on ? 1 : 0}">${on ? "Tắt AI" : "Bật AI"}</button>
@@ -164,7 +168,7 @@ function camTableHead(scopeIds) {
       <input type="checkbox" class="pick-box" data-act="pick-all" data-ids="${scopeIds.join(",")}"
         ${all ? "checked" : ""} ${some ? 'data-indeterminate="1"' : ""} aria-label="Chọn tất cả camera trong bảng">
     </th>
-    <th>CAMERA</th><th>KÊNH</th><th>VỊ TRÍ</th><th>LUỒNG</th><th>AI</th><th style="width:250px"></th>
+    <th>CAMERA</th><th>KÊNH</th><th>VỊ TRÍ</th><th>LUỒNG</th><th>AI</th><th style="width:320px"></th>
   </tr></thead>`;
 }
 
@@ -496,6 +500,168 @@ const openMapBtn = document.querySelector("#open-map-btn");
 if (openMapBtn)
   openMapBtn.addEventListener("click", () => openCameraMap(nvrState.mapCameraId));
 
+/* ---------- Vẽ vùng nhận diện ----------
+   Toạ độ lưu theo TỈ LỆ 0-1 của khung hình, không theo pixel: camera đổi độ
+   phân giải hay đường ống đổi bề ngang chụp thì vùng vẫn đúng chỗ. */
+const DEFAULT_ROI = [[0, 0.5], [1, 0.5], [1, 1], [0, 1]];
+const roiState = { cameraId: null, points: [], ratio: 9 / 16 };
+
+function openRoiEditor(cameraId) {
+  const camera = nvrState.cameras.find((c) => c.id === cameraId);
+  const modal = document.querySelector("#roi-modal");
+  if (!camera || !modal) return;
+
+  roiState.cameraId = cameraId;
+  roiState.points = (camera.roi_polygon || []).map((p) => [p[0], p[1]]);
+  document.querySelector("#roi-title").textContent = `Vùng nhận diện — ${camera.name}`;
+
+  const image = document.querySelector("#roi-image");
+  const loading = document.querySelector("#roi-loading");
+  loading.hidden = false;
+  loading.textContent = "Đang lấy ảnh từ camera…";
+  image.removeAttribute("src");
+  modal.showModal();
+
+  // Ảnh nền là ảnh THẬT của camera, không phải khung trống: không nhìn thấy
+  // đường thì không thể vẽ vùng cho đúng làn xe.
+  fetch(`/api/cameras/${cameraId}/snapshot?width=960`)
+    .then((response) => {
+      if (!response.ok) throw new Error("chưa có hình");
+      return response.blob();
+    })
+    .then((blob) => {
+      image.src = URL.createObjectURL(blob);
+      image.onload = () => {
+        roiState.ratio = image.naturalHeight / Math.max(1, image.naturalWidth);
+        loading.hidden = true;
+        drawRoi();
+      };
+    })
+    .catch(() => {
+      loading.textContent =
+        "Camera chưa có hình nên không xem trước được. Vẫn vẽ và lưu vùng được, nhưng nên đợi có hình cho chính xác.";
+      drawRoi();
+    });
+}
+
+function roiCanvasSize() {
+  const canvas = document.querySelector("#roi-canvas");
+  const rect = canvas.getBoundingClientRect();
+  return { canvas, width: rect.width || 1, height: rect.height || 1 };
+}
+
+function drawRoi() {
+  const { canvas, width, height } = roiCanvasSize();
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, width, height);
+
+  const points = roiState.points.length ? roiState.points : DEFAULT_ROI;
+  const dùngMặcĐịnh = roiState.points.length === 0;
+  const pixels = points.map(([x, y]) => [x * width, y * height]);
+
+  // Làm mờ phần NGOÀI vùng để thấy ngay chỗ nào bị bỏ qua.
+  ctx.fillStyle = "rgba(4, 9, 15, 0.62)";
+  ctx.fillRect(0, 0, width, height);
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.beginPath();
+  pixels.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalCompositeOperation = "source-over";
+
+  ctx.strokeStyle = dùngMặcĐịnh ? "#f7b955" : "#22d3ee";
+  ctx.lineWidth = 2;
+  ctx.setLineDash(dùngMặcĐịnh ? [7, 5] : []);
+  ctx.beginPath();
+  pixels.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  if (!dùngMặcĐịnh) {
+    ctx.fillStyle = "#22d3ee";
+    pixels.forEach(([x, y], index) => {
+      ctx.beginPath();
+      ctx.arc(x, y, index === pixels.length - 1 ? 7 : 5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  const note = document.querySelector("#roi-note");
+  if (dùngMặcĐịnh) {
+    note.innerHTML =
+      "Đang dùng <strong>vùng mặc định: nửa dưới khung hình</strong> — nơi xe ở gần camera nhất nên biển to và rõ nhất. Bấm lên ảnh để vẽ vùng riêng.";
+  } else if (roiState.points.length < 3) {
+    note.innerHTML = `Đã đặt <strong>${roiState.points.length}</strong> đỉnh. Cần ít nhất <strong>3</strong> đỉnh mới lưu được.`;
+  } else {
+    note.innerHTML = `Vùng riêng <strong>${roiState.points.length}</strong> đỉnh. Chỉ xe có điểm chạm đường nằm trong vùng mới được đọc biển.`;
+  }
+  document.querySelector("#roi-save-btn").disabled =
+    roiState.points.length > 0 && roiState.points.length < 3;
+}
+
+const roiCanvas = document.querySelector("#roi-canvas");
+if (roiCanvas)
+  roiCanvas.addEventListener("click", (event) => {
+    const { width, height } = roiCanvasSize();
+    const rect = roiCanvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / width;
+    const y = (event.clientY - rect.top) / height;
+
+    // Bấm lại đúng đỉnh cuối = xoá đỉnh đó, khỏi phải vẽ lại từ đầu khi lỡ tay.
+    const last = roiState.points[roiState.points.length - 1];
+    if (last && Math.hypot(last[0] - x, last[1] - y) < 0.02) {
+      roiState.points.pop();
+    } else {
+      roiState.points.push([
+        Math.min(1, Math.max(0, x)),
+        Math.min(1, Math.max(0, y)),
+      ]);
+    }
+    drawRoi();
+  });
+
+const roiClearBtn = document.querySelector("#roi-clear-btn");
+if (roiClearBtn)
+  roiClearBtn.addEventListener("click", () => {
+    roiState.points = [];
+    drawRoi();
+  });
+
+const roiDefaultBtn = document.querySelector("#roi-default-btn");
+if (roiDefaultBtn)
+  roiDefaultBtn.addEventListener("click", () => saveRoi([]));
+
+const roiSaveBtn = document.querySelector("#roi-save-btn");
+if (roiSaveBtn) roiSaveBtn.addEventListener("click", () => saveRoi(roiState.points));
+
+async function saveRoi(points) {
+  if (!roiState.cameraId) return;
+  if (points.length > 0 && points.length < 3) return;
+  try {
+    await request(`/api/cameras/${roiState.cameraId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roi_polygon: points }),
+    });
+    showToast(
+      points.length
+        ? `Đã lưu vùng ${points.length} đỉnh, camera đang khởi động lại để áp dụng.`
+        : "Đã về vùng mặc định (nửa dưới khung hình).",
+    );
+    document.querySelector("#roi-modal").close();
+    await loadNvrs();
+  } catch (err) {
+    showToast("Lỗi lưu vùng: " + err.message, true);
+  }
+}
+
+window.addEventListener("resize", () => {
+  if (document.querySelector("#roi-modal")?.open) drawRoi();
+});
+
 /** Nhận "21.0278, 105.8342" hoặc link Google Maps dán vào. */
 function parseCoordinates(text) {
   const value = String(text || "").trim();
@@ -708,6 +874,11 @@ if (nvrListEl)
 
     if (act === "map-cam") {
       openCameraMap(id);
+      return;
+    }
+
+    if (act === "roi-cam") {
+      openRoiEditor(id);
       return;
     }
 

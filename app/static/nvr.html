@@ -148,6 +148,33 @@
       </form>
     </dialog>
 
+    <dialog id="roi-modal" class="modal roi-modal">
+      <div class="map-head">
+        <div>
+          <h3 id="roi-title" style="margin: 0;">Vùng nhận diện</h3>
+          <p style="margin: 4px 0 0; color: var(--muted); font-size: 12px;">
+            Bấm lên ảnh để đặt các đỉnh, bấm lại đỉnh cuối để xoá nó. Chỉ xe nằm trong vùng mới được đọc biển.
+          </p>
+        </div>
+        <button type="button" class="close-btn" onclick="document.getElementById('roi-modal').close()">✕</button>
+      </div>
+
+      <div class="roi-stage">
+        <img id="roi-image" alt="Ảnh hiện tại từ camera" />
+        <canvas id="roi-canvas"></canvas>
+        <div id="roi-loading" class="roi-loading">Đang lấy ảnh từ camera…</div>
+      </div>
+
+      <p class="roi-note" id="roi-note"></p>
+
+      <div class="modal-actions" style="margin-top: 14px;">
+        <button type="button" class="secondary-button" id="roi-default-btn">Dùng mặc định (nửa dưới)</button>
+        <button type="button" class="secondary-button" id="roi-clear-btn">Vẽ lại</button>
+        <button type="button" class="secondary-button" onclick="document.getElementById('roi-modal').close()">Hủy</button>
+        <button type="button" class="primary-button" id="roi-save-btn">Lưu vùng</button>
+      </div>
+    </dialog>
+
     <dialog id="map-modal" class="modal map-modal">
       <div class="map-head">
         <div>

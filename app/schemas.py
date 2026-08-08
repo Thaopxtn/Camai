@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -98,6 +99,27 @@ class CameraUpdate(StrictRequestModel):
     enabled: bool | None = None
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
+    # Vùng nhận diện theo tỉ lệ 0-1. Danh sách rỗng = xoá vùng riêng, quay về
+    # mặc định (nửa dưới khung hình).
+    roi_polygon: list[list[float]] | None = None
+
+    @field_validator("roi_polygon")
+    @classmethod
+    def validate_roi_polygon(
+        cls, value: list[list[float]] | None
+    ) -> list[list[float]] | None:
+        if value is None or not value:
+            return value
+        if len(value) < 3:
+            raise ValueError("Vùng nhận diện cần ít nhất 3 điểm")
+        if len(value) > 40:
+            raise ValueError("Vùng nhận diện tối đa 40 điểm")
+        for point in value:
+            if len(point) != 2:
+                raise ValueError("Mỗi điểm phải có đúng 2 giá trị [x, y]")
+            if not all(0.0 <= float(v) <= 1.0 for v in point):
+                raise ValueError("Toạ độ vùng phải nằm trong khoảng 0-1")
+        return [[float(p[0]), float(p[1])] for p in value]
 
 
 class CameraBulkAction(StrictRequestModel):
@@ -121,6 +143,21 @@ class CameraPublic(BaseModel):
     quality: Literal["high", "sub"] = "high"
     latitude: float | None = None
     longitude: float | None = None
+    # None = chưa đặt riêng, worker dùng mặc định nửa dưới khung hình.
+    roi_polygon: list[list[float]] | None = None
+
+
+def _parse_roi(raw: Any) -> list[list[float]] | None:
+    """Vùng lưu dạng chuỗi JSON. Hỏng thì coi như chưa đặt, đừng làm sập API."""
+    if not raw:
+        return None
+    try:
+        points = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(points, list) or len(points) < 3:
+        return None
+    return [[float(p[0]), float(p[1])] for p in points if len(p) == 2]
 
 
 def camera_to_public(camera: dict[str, Any]) -> dict[str, Any]:
@@ -142,4 +179,5 @@ def camera_to_public(camera: dict[str, Any]) -> dict[str, Any]:
         quality="sub" if camera.get("quality") == "sub" else "high",
         latitude=camera.get("latitude"),
         longitude=camera.get("longitude"),
+        roi_polygon=_parse_roi(camera.get("roi_polygon")),
     ).model_dump()

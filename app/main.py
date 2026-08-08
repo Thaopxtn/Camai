@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import subprocess
 from contextlib import asynccontextmanager
@@ -695,17 +696,33 @@ async def update_camera(camera_id: str, data: CameraUpdate) -> dict:
     if not camera:
         raise HTTPException(status_code=404, detail="Camera not found")
 
+    # exclude_none=False cho riêng roi_polygon: gửi [] nghĩa là XOÁ vùng riêng
+    # để quay về mặc định, không phải "bỏ qua trường này".
     changes = data.model_dump(exclude_unset=True, exclude_none=True)
     enabled = changes.pop("enabled", None)
     if enabled is not None:
         # Lưu vào DB để giữ được sau khi khởi động lại, rồi áp ngay cho worker.
         changes["enabled"] = 1 if enabled else 0
+
+    roi_changed = "roi_polygon" in changes
+    if roi_changed:
+        points = changes["roi_polygon"]
+        changes["roi_polygon"] = json.dumps(points) if points else None
+
     if changes:
         database.update_camera(camera_id, changes)
     if enabled is not None and camera_id in workers:
         workers[camera_id].set_enabled(enabled)
 
     updated = database.get_camera(camera_id) or camera
+
+    # Worker đọc vùng nhận diện lúc khởi tạo nên phải dựng lại thì mới có hiệu
+    # lực; không làm thì người dùng vẽ xong tưởng đã áp mà thực tế vẫn vùng cũ.
+    if roi_changed and camera_id in workers:
+        old = workers.pop(camera_id)
+        await asyncio.to_thread(old.stop)
+        await initialize_camera_worker(CameraRecord(**updated))
+
     return {"status": "ok", "camera": camera_to_public(updated)}
 
 

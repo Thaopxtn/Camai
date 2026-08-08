@@ -40,6 +40,9 @@ class CameraRecord:
     # Toạ độ để ghim lên bản đồ. Để trống khi chưa khảo sát vị trí thật.
     latitude: float | None = None
     longitude: float | None = None
+    # Vùng nhận diện: JSON danh sách điểm [[x,y],...] theo TỈ LỆ 0-1 của khung
+    # hình, nên không phụ thuộc độ phân giải. Để trống = nửa dưới khung hình.
+    roi_polygon: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +149,7 @@ class EventDatabase:
                 "quality TEXT NOT NULL DEFAULT 'high'",
                 "latitude REAL",
                 "longitude REAL",
+                "roi_polygon TEXT",
             ]:
                 try:
                     connection.execute(f"ALTER TABLE cameras ADD COLUMN {col}")
@@ -302,10 +306,10 @@ class EventDatabase:
                 """
                 INSERT INTO cameras
                     (id, name, location, rtsp_url, nvr_id, channel, stream_key,
-                     enabled, quality, latitude, longitude)
+                     enabled, quality, latitude, longitude, roi_polygon)
                 VALUES
                     (:id, :name, :location, :rtsp_url, :nvr_id, :channel, :stream_key,
-                     :enabled, :quality, :latitude, :longitude)
+                     :enabled, :quality, :latitude, :longitude, :roi_polygon)
                 """,
                 values
             )
@@ -381,7 +385,7 @@ class EventDatabase:
     def update_camera(self, camera_id: str, changes: dict[str, Any]) -> None:
         allowed = {
             "name", "location", "rtsp_url", "channel", "stream_key", "enabled",
-            "quality", "latitude", "longitude",
+            "quality", "latitude", "longitude", "roi_polygon",
         }
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:
