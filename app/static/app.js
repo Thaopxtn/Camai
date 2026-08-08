@@ -265,9 +265,30 @@ function renderRecognition(recognitionMap, go2rtcOnline = true) {
 
   elements.cameraStat.textContent = connected ? "Đang hoạt động" : "WebRTC sẵn sàng";
   elements.cameraDetail.textContent = connected ? "RTSP + AI đã kết nối" : "go2rtc đang trực tuyến";
-  elements.sideStatusDot.classList.add("online");
-  elements.sideStatusTitle.textContent = "Hệ thống trực tuyến";
-  elements.sideStatusCopy.textContent = connected ? "AI đang phân tích" : "WebRTC đã sẵn sàng";
+
+  // Mô hình AI hỏng thì KHÔNG được báo "Hệ thống trực tuyến". Đã xảy ra thật:
+  // tệp mô hình trong nhớ đệm hỏng (INVALID_PROTOBUF) nên OCR chết hoàn toàn,
+  // nhưng lỗi chỉ được ghi vào #ai-state-title vốn nằm trong một khối
+  // display:none — camera vẫn chạy, đèn vẫn xanh, không ai biết gì suốt hàng
+  // giờ. Ô trạng thái ở thanh bên là chỗ NHÌN THẤY được, nên báo ở đây.
+  if (modelError) {
+    elements.sideStatusDot.classList.add("error");
+    elements.sideStatusTitle.textContent = "AI không đọc được biển";
+    elements.sideStatusCopy.textContent = modelError;
+    elements.cameraDetail.textContent = "Mô hình nhận diện lỗi";
+    elements.aiStateTitle.textContent = "Mô hình nhận diện lỗi";
+    elements.aiStateCopy.textContent = modelError;
+    return;
+  }
+  if (!allReady && enabled) {
+    elements.sideStatusDot.classList.add("error");
+    elements.sideStatusTitle.textContent = "Đang tải mô hình AI";
+    elements.sideStatusCopy.textContent = "Chưa đọc được biển cho tới khi xong";
+  } else {
+    elements.sideStatusDot.classList.add("online");
+    elements.sideStatusTitle.textContent = "Hệ thống trực tuyến";
+    elements.sideStatusCopy.textContent = connected ? "AI đang phân tích" : "WebRTC đã sẵn sàng";
+  }
 
   if (!enabled) {
     elements.aiStateTitle.textContent = "Nhận diện đang tạm dừng";
