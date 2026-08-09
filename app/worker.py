@@ -1262,7 +1262,9 @@ class RecognitionWorker:
                     self.settings, "vehicle_tracking_video_lead_seconds", 0.45
                 )
             ),
-            "objects": objects,
+            # Chỉ giao diện mới lọc theo cờ hiển thị. Giá trị TRẢ VỀ giữ
+            # nguyên mọi track, vì nó là đầu vào của _vehicle_crop_boxes.
+            "objects": [o for o in objects if o.get("hien_thi", True)],
         }
         return objects
 

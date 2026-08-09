@@ -972,13 +972,6 @@ class VehicleTracker:
                 continue
             if track.missed > self.max_display_missed:
                 continue
-            # Track được MỞ ở ngưỡng cao (init_confidence) nhưng sau đó chỉ cần
-            # detection yếu là nối tiếp được — cố ý, để không đứt track khi xe
-            # bị che. Cái giá là track lạc có thể bám vào nền (tường, lề đường)
-            # và trôi ở đó với điểm số rất thấp. Ngưỡng này chỉ chặn việc VẼ
-            # chúng ra; track vẫn sống để nối lại nếu xe xuất hiện trở lại.
-            if track.display_score < self.min_display_score:
-                continue
             box = self._clip_box(
                 track.box,
                 frame_width,
@@ -989,6 +982,15 @@ class VehicleTracker:
             track_code = f"V{track.track_id:04d}"
             snapshots.append(
                 {
+                    # Track được MỞ ở ngưỡng cao (init_confidence) nhưng sau đó
+                    # chỉ cần detection yếu là nối tiếp được — cố ý, để không
+                    # đứt track khi xe bị che. Cái giá là track lạc bám vào nền
+                    # (tường, lề đường) và trôi ở đó với điểm rất thấp.
+                    # ĐÁNH DẤU chứ KHÔNG loại khỏi danh sách: danh sách này còn
+                    # là đầu vào của khâu ĐỌC BIỂN. Loại ở đây thì hộp ma biến
+                    # mất khỏi màn hình nhưng xe thật cũng mất luôn cơ hội được
+                    # đọc biển — bịt mắt AI trong im lặng.
+                    "hien_thi": track.display_score >= self.min_display_score,
                     "track_id": track_code,
                     "box": [int(round(value)) for value in box],
                     "label": f"{track.category} #{track.track_id}",
