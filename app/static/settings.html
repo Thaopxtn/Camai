@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CamAI · Cài đặt & tự kiểm tra</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/settings.css" />
+  </head>
+  <body class="settings-body">
+    <header class="settings-head">
+      <div>
+        <h1>Cài đặt &amp; tự kiểm tra</h1>
+        <p class="sub">
+          Mỗi tham số kèm số đo thật. Đổi xong hãy nhìn bảng <strong>sản lượng</strong>
+          bên phải — đó mới là mục tiêu, không phải độ dài hàng đợi.
+        </p>
+      </div>
+      <nav class="settings-nav">
+        <a href="/">Trực tiếp</a>
+        <a href="/nvr">Quản lý NVR</a>
+        <a href="/wall">Tường video</a>
+      </nav>
+    </header>
+
+    <main class="settings-main">
+      <section class="settings-cols" id="danh-sach">
+        <p class="loading">Đang tải cài đặt…</p>
+      </section>
+
+      <aside class="selftest" id="tu-kiem-tra">
+        <div class="selftest-sticky">
+          <h2>Tự kiểm tra</h2>
+
+          <div class="kpi-grid">
+            <div class="kpi kpi-primary">
+              <span class="kpi-label">Biển đọc được</span>
+              <strong class="kpi-value" id="kpi-phut">–</strong>
+              <span class="kpi-unit">trong phút qua</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Trung bình 5 phút</span>
+              <strong class="kpi-value" id="kpi-5phut">–</strong>
+              <span class="kpi-unit">biển/phút</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Hàng đợi</span>
+              <strong class="kpi-value" id="kpi-queue">–</strong>
+              <span class="kpi-unit">ảnh chờ đọc</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Xe trên màn hình</span>
+              <strong class="kpi-value" id="kpi-xe">–</strong>
+              <span class="kpi-unit">để chuẩn hoá so sánh</span>
+            </div>
+          </div>
+
+          <p class="selftest-hint">
+            So sánh hai lần đo chỉ có nghĩa khi <strong>số xe</strong> gần bằng nhau.
+            Lưu lượng đường thay đổi giữa các lần đo là nguồn nhầm lẫn lớn nhất.
+          </p>
+
+          <table class="selftest-table">
+            <thead>
+              <tr><th>Camera</th><th>Đợi</th><th>Xe</th><th>OCR</th><th>Lượt/phút</th></tr>
+            </thead>
+            <tbody id="bang-camera"></tbody>
+          </table>
+
+          <p class="selftest-foot" id="chan-trang">–</p>
+        </div>
+      </aside>
+    </main>
+
+    <div class="toast" id="toast" hidden></div>
+    <script src="/settings.js"></script>
+  </body>
+</html>

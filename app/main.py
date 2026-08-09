@@ -46,6 +46,7 @@ from .nvr_discovery import (
     probe_nvr_cameras,
 )
 from .playback import nvr_live_source, register_go2rtc_stream, remove_go2rtc_stream
+from .tunables import BANG_TRA, NHOM_THU_TU, TUNABLES, ep_kieu
 
 
 # Mức log đặt được từ ngoài (LOG_LEVEL=DEBUG) — có những thứ chỉ đo được khi
@@ -123,6 +124,27 @@ def build_ai_backends():
     return local_detector, local_lpr
 
 
+def ap_cai_dat_da_luu() -> None:
+    """Áp cài đặt người dùng đã đổi, ĐÈ LÊN biến môi trường.
+
+    Chạy TRƯỚC khi dựng bộ nhận diện: vài tham số (số tiến trình, cỡ ảnh) chỉ
+    được đọc lúc khởi tạo, đọc sau thì đổi mà không có tác dụng.
+    """
+    try:
+        luu = database.get_settings_overrides()
+    except Exception:
+        LOGGER.warning("Không đọc được cài đặt đã lưu; dùng mặc định")
+        return
+    for khoa, chuoi in luu.items():
+        if khoa not in BANG_TRA:
+            continue
+        try:
+            setattr(settings, khoa, ep_kieu(khoa, chuoi))
+        except (TypeError, ValueError, KeyError):
+            LOGGER.warning("Bỏ qua cài đặt hỏng: %s = %r", khoa, chuoi)
+
+
+ap_cai_dat_da_luu()
 vehicle_detector, engine = build_ai_backends()
 processor = EventProcessor(settings, database, engine)
 workers: dict[str, RecognitionWorker] = {}
@@ -828,6 +850,129 @@ async def _auto_detect_ignore_regions(camera_id: str) -> None:
         )
     except Exception:
         LOGGER.warning("Không tự dò được vùng chữ cho %s", camera_id, exc_info=True)
+
+
+@app.get("/api/settings")
+async def get_app_settings() -> dict:
+    """Danh mục tham số chỉnh được, kèm giá trị hiện tại và hướng dẫn."""
+    luu = await asyncio.to_thread(database.get_settings_overrides)
+    muc = []
+    for goc in TUNABLES:
+        m = dict(goc)
+        m["gia_tri"] = getattr(settings, goc["khoa"], None)
+        # "Đã đổi" khác "khác mặc định": người dùng cần biết cái nào do MÌNH
+        # đặt để còn trả về nguyên trạng.
+        m["da_doi"] = goc["khoa"] in luu
+        muc.append(m)
+    return {"status": "ok", "nhom": NHOM_THU_TU, "items": muc}
+
+
+@app.put("/api/settings")
+async def update_app_settings(data: dict) -> dict:
+    """Lưu và áp ngay. Tham số cần dựng lại tiến trình con thì báo rõ."""
+    doi = data.get("thay_doi") or {}
+    if not isinstance(doi, dict):
+        raise HTTPException(status_code=400, detail="thay_doi phải là object")
+    da_ap: list[str] = []
+    can_khoi_dong_lai = False
+    for khoa, gia_tri in doi.items():
+        if khoa not in BANG_TRA:
+            raise HTTPException(status_code=400, detail=f"Không có tham số {khoa}")
+        try:
+            sach = ep_kieu(khoa, gia_tri)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"Giá trị không hợp lệ cho {khoa}")
+        setattr(settings, khoa, sach)
+        await asyncio.to_thread(database.set_setting_override, khoa, str(sach))
+        da_ap.append(khoa)
+        if BANG_TRA[khoa].get("can_khoi_dong_lai"):
+            can_khoi_dong_lai = True
+    return {
+        "status": "ok",
+        "da_ap": da_ap,
+        "can_khoi_dong_lai": can_khoi_dong_lai,
+    }
+
+
+@app.delete("/api/settings/{khoa}")
+async def reset_app_setting(khoa: str) -> dict:
+    """Trả một tham số về mặc định. Có hiệu lực sau khi khởi động lại."""
+    if khoa not in BANG_TRA:
+        raise HTTPException(status_code=404, detail="Không có tham số này")
+    await asyncio.to_thread(database.clear_setting_override, khoa)
+    return {"status": "ok", "can_khoi_dong_lai": True}
+
+
+@app.get("/api/selftest")
+async def selftest_metrics() -> dict:
+    """Thông số gọn để TỰ KIỂM TRA sau khi chỉnh cài đặt.
+
+    Gom sẵn đúng những con số cần nhìn khi thử một thay đổi, thay vì bắt người
+    dùng tự lọc từ /api/stats: sản lượng (mục tiêu thật), hàng đợi và độ trễ
+    (dấu hiệu quá tải), số xe (để chuẩn hoá — lưu lượng thay đổi giữa các lần
+    đo là nguồn nhầm lẫn lớn nhất khi so sánh).
+    """
+    def _dem() -> tuple[int, int]:
+        import sqlite3
+        from datetime import datetime as _dt
+        db = sqlite3.connect(f"file:{settings.database_path}?mode=ro", uri=True)
+        tz = ZoneInfo("Asia/Ho_Chi_Minh")
+        now = _dt.now(tz)
+        p1 = p5 = 0
+        for (t,) in db.execute(
+            "SELECT captured_at FROM events ORDER BY id DESC LIMIT 3000"
+        ):
+            try:
+                d = _dt.fromisoformat(t).astimezone(tz)
+            except (TypeError, ValueError):
+                continue
+            giay = (now - d).total_seconds()
+            if giay < 60:
+                p1 += 1
+            if giay < 300:
+                p5 += 1
+        return p1, p5
+
+    phut1, phut5 = await asyncio.to_thread(_dem)
+    cams = await asyncio.to_thread(database.list_cameras)
+    ten = {c["id"]: c["name"] for c in cams}
+    hang = []
+    for cid, w in workers.items():
+        st = w.status()
+        if not st.get("enabled"):
+            continue
+        hang.append(
+            {
+                "camera": ten.get(cid, cid),
+                "hang_doi": st.get("queue_size", 0),
+                "xe": st.get("tracked_vehicles", 0),
+                "ocr_ms": round(st.get("inference_ms") or 0),
+                "luot_moi_phut": round((st.get("fps", {}).get("ai") or 0) * 60),
+                "fps_cam": st.get("fps", {}).get("cam", 0),
+                "roi_khung": st.get("fps", {}).get("drops", 0),
+                "luong": bool(st.get("stream_connected")),
+                "loi": st.get("last_error"),
+            }
+        )
+    hang.sort(key=lambda x: -x["hang_doi"])
+    return {
+        "status": "ok",
+        "san_luong": {"phut_qua": phut1, "trung_binh_5_phut": round(phut5 / 5, 1)},
+        "tong": {
+            "hang_doi": sum(x["hang_doi"] for x in hang),
+            "xe": sum(x["xe"] for x in hang),
+            "roi_khung": round(sum(x["roi_khung"] for x in hang), 1),
+            "luot_moi_phut": sum(x["luot_moi_phut"] for x in hang),
+            "camera_co_luong": sum(1 for x in hang if x["luong"]),
+            "tong_camera": len(hang),
+        },
+        "camera": hang,
+    }
+
+
+@app.get("/settings", include_in_schema=False)
+async def settings_page() -> FileResponse:
+    return FileResponse(STATIC_DIR / "settings.html")
 
 
 @app.post("/api/cameras/{camera_id}/detect-text-regions")

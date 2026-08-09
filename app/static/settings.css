@@ -1,0 +1,208 @@
+/* Trang cài đặt. Hai cột: chỉnh bên trái, hậu quả bên phải — người dùng phải
+   thấy được kết quả của thay đổi mà không rời trang. */
+
+.settings-body {
+  max-width: 1480px;
+  margin: 0 auto;
+  padding: 22px 26px 60px;
+}
+
+.settings-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 22px;
+}
+.settings-head h1 { margin: 0; font-size: 22px; }
+.settings-head .sub {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  max-width: 62ch;
+  line-height: 1.55;
+}
+.settings-nav { display: flex; gap: 8px; }
+.settings-nav a {
+  padding: 7px 13px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+}
+.settings-nav a:hover { color: var(--text); border-color: rgba(34,211,238,.4); }
+
+.settings-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 26px;
+  align-items: start;
+}
+@media (max-width: 1120px) {
+  .settings-main { grid-template-columns: 1fr; }
+  .selftest-sticky { position: static !important; }
+}
+
+.group { margin-bottom: 30px; }
+.group > h2 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: .09em;
+  color: var(--muted);
+  margin: 0 0 12px;
+}
+
+.tune {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 15px 17px;
+  margin-bottom: 12px;
+  background: var(--panel);
+}
+/* Viền trái đánh dấu tham số người dùng đã tự đổi — để phân biệt với mặc
+   định khi đi tìm nguyên nhân một thay đổi hành vi. */
+.tune.is-changed { border-left: 3px solid var(--accent, #22d3ee); }
+
+.tune-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.tune-head h3 { margin: 0; font-size: 15px; }
+.badge-changed, .badge-restart {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.badge-changed { background: rgba(34,211,238,.16); color: #67e8f9; }
+.badge-restart { background: rgba(247,185,85,.16); color: #f7b955; }
+
+.tune-what {
+  margin: 7px 0 12px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+  opacity: .88;
+}
+
+.num-row { display: flex; align-items: center; gap: 10px; }
+.num-row input[type="number"] {
+  width: 130px;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.num-row .unit { color: var(--muted); font-size: 13px; }
+.num-row .range {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.switch { display: flex; align-items: center; gap: 9px; font-size: 13px; cursor: pointer; }
+.switch input { width: 17px; height: 17px; accent-color: #22d3ee; }
+
+/* Hướng dẫn và cảnh báo phải đọc được ngay cạnh ô nhập, không giấu sau tooltip:
+   người dùng cần biết TRƯỚC khi gõ, không phải sau. */
+.tune-guide, .tune-warn {
+  margin: 11px 0 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  padding: 9px 11px;
+  border-radius: 9px;
+}
+.tune-guide { background: rgba(34,211,238,.07); color: #a5c9d4; }
+.tune-warn { background: rgba(251,113,133,.09); color: #fda4af; }
+
+.tune-actions { display: flex; gap: 8px; margin-top: 13px; }
+.mini {
+  padding: 6px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(34,211,238,.4);
+  background: rgba(34,211,238,.12);
+  color: #a5f3fc;
+  font-size: 13px;
+  cursor: pointer;
+}
+.mini:hover { background: rgba(34,211,238,.2); }
+.mini.ghost { background: transparent; border-color: var(--line); color: var(--muted); }
+
+/* --------------------------------------------------------- Tự kiểm tra */
+.selftest-sticky { position: sticky; top: 18px; }
+.selftest h2 { margin: 0 0 13px; font-size: 15px; }
+
+.kpi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.kpi {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 11px 13px;
+  background: var(--panel);
+}
+/* Sản lượng là MỤC TIÊU thật, nên nó chiếm cả hàng và to hơn hẳn — cả dự án
+   này từng sai vì tối ưu vào độ dài hàng đợi thay vì số biển đọc được. */
+.kpi-primary { grid-column: 1 / -1; border-color: rgba(34,211,238,.4); }
+.kpi-label { display: block; font-size: 11.5px; color: var(--muted); }
+.kpi-value {
+  display: block;
+  font-size: 27px;
+  line-height: 1.15;
+  margin: 3px 0 1px;
+  font-variant-numeric: tabular-nums;
+}
+.kpi-primary .kpi-value { font-size: 38px; color: #67e8f9; }
+.kpi-unit { font-size: 11.5px; color: var(--muted); }
+
+.selftest-hint {
+  margin: 12px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(247,185,85,.08);
+}
+
+.selftest-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.selftest-table th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.selftest-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid rgba(148,163,184,.09);
+  font-variant-numeric: tabular-nums;
+}
+.selftest-table td:first-child {
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.selftest-table .warn { color: #f7b955; }
+.selftest-table tr.is-bad td { color: #fb7185; }
+.selftest-foot { margin-top: 11px; font-size: 11.5px; color: var(--muted); }
+
+.loading { color: var(--muted); font-size: 13px; }
+
+.toast {
+  position: fixed;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 11px 19px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid rgba(34,211,238,.4);
+  font-size: 13px;
+  z-index: 60;
+  max-width: 82vw;
+}
+.toast.is-error { border-color: rgba(251,113,133,.5); color: #fda4af; }

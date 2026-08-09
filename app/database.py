@@ -141,6 +141,14 @@ class EventDatabase:
                     ON camera_health_logs(camera_id, timestamp);
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
             # Safe migrations for existing cameras table
             for col in [
                 "nvr_id TEXT",
@@ -412,4 +420,24 @@ class EventDatabase:
             ).fetchall()
             return {row["nvr_id"]: int(row["total"]) for row in rows}
 
+    # ------------------------------------------------------------ Cài đặt chạy
+    # Chỉ lưu tham số NGƯỜI DÙNG đã đổi. Không có bản ghi = dùng giá trị mặc
+    # định/biến môi trường, nên nâng cấp phần mềm vẫn đổi được mặc định.
+    def get_settings_overrides(self) -> dict[str, str]:
+        with self._lock, self._connection() as connection:
+            return {
+                row[0]: row[1]
+                for row in connection.execute("SELECT key, value FROM app_settings")
+            }
 
+    def set_setting_override(self, key: str, value: str) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def clear_setting_override(self, key: str) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute("DELETE FROM app_settings WHERE key = ?", (key,))
