@@ -278,6 +278,10 @@ class EventProcessor:
         full_frame_bgr: np.ndarray | None = None,
         roi_x_offset: int = 0,
         roi_y_offset: int = 0,
+        # (x, y, rộng, cao) -> True nếu điểm nằm trong vùng người dùng đã
+        # khoanh để BỎ QUA. Truyền vào thay vì tự đọc, để EventProcessor khỏi
+        # phải biết gì về camera.
+        ignore_test: Any = None,
     ) -> tuple[list[dict[str, Any]], list[PlatePrediction]]:
         captured_at = captured_at or utc_now()
         raw_predictions = self.engine.predict(frame_bgr)
@@ -303,6 +307,24 @@ class EventProcessor:
             predictions = raw_predictions
 
         frame_h, frame_w = target_frame.shape[:2]
+
+        # Vứt biển đọc được từ VÙNG BỎ QUA. Bộ dò biển bắt cả chữ in chìm trên
+        # video (tên camera, đồng hồ ngày giờ); chúng đứng yên nên khung nào
+        # cũng đọc ra và sinh ra sự kiện rác lặp đi lặp lại ở đúng một chỗ.
+        # Lọc ở ĐÂY vì hộp vừa được quy về toạ độ khung đầy đủ ngay phía trên,
+        # tức cùng hệ toạ độ với vùng bỏ qua người dùng vẽ.
+        if ignore_test is not None and predictions:
+            predictions = [
+                p
+                for p in predictions
+                if not ignore_test(
+                    (p.box[0] + p.box[2]) / 2.0,
+                    (p.box[1] + p.box[3]) / 2.0,
+                    frame_w,
+                    frame_h,
+                )
+            ]
+
         frame_diagonal = (frame_w ** 2 + frame_h ** 2) ** 0.5
 
         with self._lock:
@@ -1035,6 +1057,12 @@ class RecognitionWorker:
         self._roi_points = self._parse_roi_points(
             getattr(camera, "roi_polygon", None)
         )
+        # Vùng BỎ QUA: chữ in chìm trên video (tên camera, đồng hồ ngày giờ).
+        # Bộ dò biển bắt cả những dòng đó và sinh biển rác — đo được nó đọc ra
+        # "TIUYCIIG02" (THUY CHIEN 02) và "20802170" (dấu vết ngày giờ).
+        self._ignore_polygons = self._parse_ignore_polygons(
+            getattr(camera, "ignore_polygons", None)
+        )
         self._pending_unrecognized: list[dict[str, Any]] = []
         self._unrecognized = collections.deque(maxlen=24)
         self._stop_event = threading.Event()
@@ -1267,6 +1295,50 @@ class RecognitionWorker:
             LOGGER.warning("Vùng nhận diện của camera không đọc được; dùng mặc định")
             return None
         return parsed if len(parsed) >= 3 else None
+
+    @staticmethod
+    def _parse_ignore_polygons(raw: Any) -> tuple[tuple[tuple[float, float], ...], ...]:
+        """Danh sách vùng bỏ qua. Hỏng thì coi như KHÔNG có vùng nào.
+
+        Cố ý ngả về "không bỏ qua gì" chứ không phải "bỏ qua tất cả": dữ liệu
+        hỏng mà lại chặn nhận diện toàn khung thì camera im lặng trong khi mọi
+        chỉ số vẫn xanh, đúng kiểu lỗi khó tìm nhất.
+        """
+        if not raw:
+            return ()
+        try:
+            groups = json.loads(raw) if isinstance(raw, str) else raw
+            parsed = tuple(
+                tuple((float(p[0]), float(p[1])) for p in polygon if len(p) == 2)
+                for polygon in groups
+            )
+        except (TypeError, ValueError, json.JSONDecodeError):
+            LOGGER.warning("Vùng bỏ qua của camera không đọc được; coi như trống")
+            return ()
+        return tuple(polygon for polygon in parsed if len(polygon) >= 3)
+
+    def ignore_polygons(self) -> tuple[tuple[tuple[float, float], ...], ...]:
+        return self._ignore_polygons
+
+    def _in_ignore_zone(self, x: float, y: float, width: int, height: int) -> bool:
+        """Điểm có nằm trong vùng bỏ qua nào không (ray casting như _point_in_roi)."""
+        if not self._ignore_polygons:
+            return False
+        nx = x / max(1, width)
+        ny = y / max(1, height)
+        for polygon in self._ignore_polygons:
+            trong = False
+            n = len(polygon)
+            for i in range(n):
+                x1, y1 = polygon[i]
+                x2, y2 = polygon[(i + 1) % n]
+                if (y1 > ny) != (y2 > ny) and nx < (x2 - x1) * (ny - y1) / (
+                    y2 - y1 + 1e-12
+                ) + x1:
+                    trong = not trong
+            if trong:
+                return True
+        return False
 
     def roi_points(self) -> tuple[tuple[float, float], ...]:
         return self._roi_points or self.DEFAULT_ROI_POINTS
@@ -1672,6 +1744,12 @@ class RecognitionWorker:
         # biển sẽ chọn ra đúng cái ảnh vô dụng — thứ mà hàm này sinh ra để tránh.
         # Lọc theo TỈ LỆ CẠNH: biển VN nằm khoảng 1,3 (xe máy 2 hàng) đến 5,5
         # (ô tô 1 hàng), còn dòng chữ in chìm dài và mỏng hơn hẳn.
+        ox, oy = crop_origin
+        ch, cw = crop_bgr.shape[:2]
+        # Khung đầy đủ, để đối chiếu với vùng bỏ qua (vốn theo tỉ lệ 0-1 của
+        # cả khung, không phải của ảnh cắt).
+        full_w = max(1, ox + cw)
+        full_h = max(1, oy + ch)
         hop_hop_le = []
         for b in seen_boxes:
             w = max(0, b[2] - b[0])
@@ -1680,15 +1758,22 @@ class RecognitionWorker:
                 continue
             if not 1.3 <= w / h <= 5.5:
                 continue
+            # Tỉ lệ cạnh chưa đủ: chữ in chìm cũng lọt qua nếu nó ngắn. Vùng
+            # người dùng khoanh mới là thứ chắc chắn.
+            if self._in_ignore_zone(
+                ox + (b[0] + b[2]) / 2.0,
+                oy + (b[1] + b[3]) / 2.0,
+                full_w,
+                full_h,
+            ):
+                continue
             hop_hop_le.append(w * h)
         if not hop_hop_le:
             return
         dien_tich = max(hop_hop_le)
         if dien_tich <= 0:
             return
-        ox, oy = crop_origin
-        h, w = crop_bgr.shape[:2]
-        tam = (ox + w / 2.0, oy + h / 2.0)
+        tam = (ox + cw / 2.0, oy + ch / 2.0)
         tolerance = max(
             1.0, getattr(self.settings, "ai_full_scan_interval_seconds", 2.0)
         )
@@ -2012,7 +2097,8 @@ class RecognitionWorker:
                     captured_at=item.get("queued_at"),
                     full_frame_bgr=full_frame,
                     roi_x_offset=item.get("roi_x_offset", 0),
-                    roi_y_offset=item.get("roi_y_offset", 0)
+                    roi_y_offset=item.get("roi_y_offset", 0),
+                    ignore_test=self._in_ignore_zone,
                 )
                 t1 = time.perf_counter()
 

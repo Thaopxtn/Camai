@@ -43,6 +43,7 @@ class CameraRecord:
     # Vùng nhận diện: JSON danh sách điểm [[x,y],...] theo TỈ LỆ 0-1 của khung
     # hình, nên không phụ thuộc độ phân giải. Để trống = nửa dưới khung hình.
     roi_polygon: str | None = None
+    ignore_polygons: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +151,9 @@ class EventDatabase:
                 "latitude REAL",
                 "longitude REAL",
                 "roi_polygon TEXT",
+                # Vùng BỎ QUA: nhiều đa giác, để loại chữ in chìm
+                # (tên camera, đồng hồ) khỏi khâu nhận diện biển.
+                "ignore_polygons TEXT",
             ]:
                 try:
                     connection.execute(f"ALTER TABLE cameras ADD COLUMN {col}")
@@ -306,10 +310,12 @@ class EventDatabase:
                 """
                 INSERT INTO cameras
                     (id, name, location, rtsp_url, nvr_id, channel, stream_key,
-                     enabled, quality, latitude, longitude, roi_polygon)
+                     enabled, quality, latitude, longitude, roi_polygon,
+                     ignore_polygons)
                 VALUES
                     (:id, :name, :location, :rtsp_url, :nvr_id, :channel, :stream_key,
-                     :enabled, :quality, :latitude, :longitude, :roi_polygon)
+                     :enabled, :quality, :latitude, :longitude, :roi_polygon,
+                     :ignore_polygons)
                 """,
                 values
             )
@@ -386,6 +392,7 @@ class EventDatabase:
         allowed = {
             "name", "location", "rtsp_url", "channel", "stream_key", "enabled",
             "quality", "latitude", "longitude", "roi_polygon",
+            "ignore_polygons",
         }
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:

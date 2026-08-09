@@ -1,0 +1,22 @@
+
+/* Chuyển giữa vùng NHẬN DIỆN và vùng BỎ QUA trong cùng một trình vẽ. */
+.roi-modes { display: flex; gap: 6px; margin: 10px 0 12px; }
+.roi-mode {
+  flex: 1;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.roi-mode:hover { color: var(--text); }
+.roi-mode.is-active {
+  background: var(--panel-2);
+  border-color: rgba(34, 211, 238, .45);
+  color: var(--text);
+  font-weight: 600;
+}
+/* Chế độ bỏ qua dùng màu đỏ, ngược nghĩa với lam của vùng nhận diện. */
+#roi-mode-ignore.is-active { border-color: rgba(251, 113, 133, .5); }

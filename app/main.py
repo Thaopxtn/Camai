@@ -696,7 +696,152 @@ async def add_camera(data: CameraCreate) -> dict:
             status_code=503,
             detail="Camera was saved, but its worker failed to start",
         )
+    # Dò chữ in chìm ở NỀN, không chặn lời gọi thêm camera: phải chờ luồng lên
+    # hình rồi lấy vài khung cách nhau, tổng cộng hơn chục giây.
+    asyncio.create_task(_auto_detect_ignore_regions(cam.id))
     return {"status": "ok", "camera": camera_to_public(asdict(cam))}
+
+
+async def _fetch_frame(camera_id: str, width: int = 1920) -> "np.ndarray | None":
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=3.0)) as client:
+            res = await client.get(
+                f"{settings.go2rtc_url}/api/frame.jpeg",
+                params={"src": camera_id, "width": width},
+            )
+        if not res.is_success or not res.content:
+            return None
+        return cv2.imdecode(
+            np.frombuffer(res.content, np.uint8), cv2.IMREAD_COLOR
+        )
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+def _iou(a: tuple, b: tuple) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    giao = max(0, x2 - x1) * max(0, y2 - y1)
+    if giao <= 0:
+        return 0.0
+    dt_a = max(0, a[2] - a[0]) * max(0, a[3] - a[1])
+    dt_b = max(0, b[2] - b[0]) * max(0, b[3] - b[1])
+    return giao / float(dt_a + dt_b - giao)
+
+
+async def detect_text_regions(
+    camera_id: str, *, so_khung: int = 6, cach_nhau: float = 1.5
+) -> list[list[list[float]]]:
+    """Tìm chữ IN CHÌM bằng tính ĐỨNG YÊN, không dùng bộ dò biển.
+
+    Đã thử dùng bộ dò biển và HỎNG: chữ in chìm có tỉ lệ ~10:1 (đo trên camera
+    thật: "TDP CHO 2 - MEDIAMART" khoảng 520x50px) còn mô hình được huấn luyện
+    cho biển tỉ lệ 1,4-5, nên nó chỉ bắt được vài ký tự lẻ. Quét cả khung cho
+    đúng 0 kết quả, quét theo ô 480px cũng 0 kết quả sau 10,9 giây.
+
+    Đặc tính dùng được là chữ in chìm ĐỨNG YÊN TUYỆT ĐỐI qua mọi khung, trong
+    khi đường, cây, xe đều đổi. Lấy nhiều khung cách nhau rồi tìm chỗ vừa
+    KHÔNG ĐỔI vừa NHIỀU CẠNH (chữ có nhiều nét; mặt đường tĩnh thì nhẵn).
+
+    Chỉ xét dải TRÊN và DƯỚI khung hình: chữ in chìm luôn nằm ở rìa, còn giữa
+    khung là đường xe chạy — khoanh nhầm vào đó sẽ chặn mất biển thật, mà lỗi
+    đó thì im lặng và rất khó phát hiện.
+    """
+    khung_list: list[Any] = []
+    for lan in range(so_khung):
+        if lan:
+            await asyncio.sleep(cach_nhau)
+        khung = await _fetch_frame(camera_id)
+        if khung is not None and khung.size:
+            khung_list.append(cv2.cvtColor(khung, cv2.COLOR_BGR2GRAY))
+    if len(khung_list) < 3:
+        return []
+    if len({k.shape for k in khung_list}) != 1:
+        return []
+
+    def _tim() -> list[list[list[float]]]:
+        chong = np.stack(khung_list).astype(np.float32)
+        H, W = chong.shape[1], chong.shape[2]
+        # 1. Chỗ KHÔNG ĐỔI qua thời gian.
+        dung_yen = chong.std(axis=0) < 3.0
+        # 2. Trong đó, chỗ NHIỀU CẠNH mới là chữ; mặt đường tĩnh thì nhẵn.
+        tb = chong.mean(axis=0).astype(np.uint8)
+        canh = cv2.Laplacian(tb, cv2.CV_32F)
+        mat_na = ((np.abs(canh) > 18.0) & dung_yen).astype(np.uint8) * 255
+        # 3. Chỉ giữ dải trên và dưới; giữa khung là đường xe chạy.
+        bien = max(8, int(H * 0.15))
+        mat_na[bien:H - bien, :] = 0
+        # 4. Nối các ký tự rời thành DÒNG chữ.
+        mat_na = cv2.morphologyEx(
+            mat_na, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (41, 9))
+        )
+        so, _, thong_ke, _ = cv2.connectedComponentsWithStats(mat_na, 8)
+        ra: list[list[list[float]]] = []
+        for i in range(1, so):
+            x, y, w, h, dt = thong_ke[i]
+            # Bỏ đốm nhiễu và bỏ vệt dài choán cả bề ngang (thường là mép mái,
+            # dây điện tĩnh — không phải chữ).
+            if dt < 900 or w < 60 or h < 12 or w > W * 0.75:
+                continue
+            if not 2.0 <= w / float(h) <= 20.0:
+                continue
+            ra.append(
+                [
+                    [max(0.0, (x - w * 0.06) / W), max(0.0, (y - h * 0.25) / H)],
+                    [min(1.0, (x + w * 1.06) / W), max(0.0, (y - h * 0.25) / H)],
+                    [min(1.0, (x + w * 1.06) / W), min(1.0, (y + h * 1.25) / H)],
+                    [max(0.0, (x - w * 0.06) / W), min(1.0, (y + h * 1.25) / H)],
+                ]
+            )
+        ra.sort(key=lambda p: -(p[1][0] - p[0][0]) * (p[2][1] - p[1][1]))
+        return ra[:12]
+
+    return await asyncio.to_thread(_tim)
+
+
+async def _auto_detect_ignore_regions(camera_id: str) -> None:
+    """Chạy một lần lúc mới thêm camera. Không đè lên vùng người dùng đã vẽ."""
+    try:
+        # Chờ luồng lên hình; go2rtc còn phải kết nối tới đầu ghi.
+        await asyncio.sleep(12.0)
+        camera = database.get_camera(camera_id)
+        if not camera or camera.get("ignore_polygons"):
+            return
+        vung = await detect_text_regions(camera_id)
+        if not vung:
+            return
+        # CỐ Ý KHÔNG TỰ LƯU. Bộ dò hiện còn sai cả hai chiều, đo trên camera
+        # thật (TDP CHO 2 - MEDIAMART, 2026-08-09):
+        #   - Bắt thừa: trả 3 vùng phủ x 0,00-0,89 ở dải dưới, trong khi dòng
+        #     chữ thật chỉ ở x 0,03-0,30. Nó bắt cả VỈA HÈ LÁT GẠCH — cũng
+        #     đứng yên, cũng nhiều cạnh.
+        #   - Bỏ sót: đồng hồ "2026-08-09 15:50:30" có phần GIÂY đổi liên tục
+        #     nên trượt tiêu chí đứng yên.
+        # Vùng bắt thừa phủ gần hết đáy khung, đúng chỗ xe chạy qua. Tự áp sẽ
+        # chặn mất biển thật mà không báo gì — loại lỗi khó phát hiện nhất.
+        # Vì vậy chỉ GỢI Ý, để người dùng bấm "Tự dò chữ" rồi tự duyệt.
+        LOGGER.info(
+            "Camera %s: dò thử thấy %d vùng chữ in chìm; KHÔNG tự áp, "
+            "vào trang cài đặt bấm 'Tự dò chữ' để xem và duyệt",
+            camera_id,
+            len(vung),
+        )
+    except Exception:
+        LOGGER.warning("Không tự dò được vùng chữ cho %s", camera_id, exc_info=True)
+
+
+@app.post("/api/cameras/{camera_id}/detect-text-regions")
+async def api_detect_text_regions(camera_id: str) -> dict:
+    """Dò lại vùng chữ in chìm theo yêu cầu; TRẢ VỀ để người dùng duyệt.
+
+    Không tự lưu: vùng bỏ qua chặn hẳn việc nhận diện ở đó, nên phải để người
+    dùng nhìn thấy trước khi áp.
+    """
+    if not database.get_camera(camera_id):
+        raise HTTPException(status_code=404, detail="Camera not found")
+    if camera_id not in workers:
+        raise HTTPException(status_code=503, detail="Camera chưa chạy")
+    return {"status": "ok", "regions": await detect_text_regions(camera_id)}
 
 
 @app.put("/api/cameras/{camera_id}")
@@ -718,6 +863,13 @@ async def update_camera(camera_id: str, data: CameraUpdate) -> dict:
         points = changes["roi_polygon"]
         changes["roi_polygon"] = json.dumps(points) if points else None
 
+    # Vùng bỏ qua cũng chỉ được worker đọc lúc khởi tạo, nên phải dựng lại y
+    # như vùng nhận diện — nếu không, người dùng vẽ xong tưởng đã áp.
+    ignore_changed = "ignore_polygons" in changes
+    if ignore_changed:
+        groups = changes["ignore_polygons"]
+        changes["ignore_polygons"] = json.dumps(groups) if groups else None
+
     if changes:
         database.update_camera(camera_id, changes)
     if enabled is not None and camera_id in workers:
@@ -727,7 +879,7 @@ async def update_camera(camera_id: str, data: CameraUpdate) -> dict:
 
     # Worker đọc vùng nhận diện lúc khởi tạo nên phải dựng lại thì mới có hiệu
     # lực; không làm thì người dùng vẽ xong tưởng đã áp mà thực tế vẫn vùng cũ.
-    if roi_changed and camera_id in workers:
+    if (roi_changed or ignore_changed) and camera_id in workers:
         old = workers.pop(camera_id)
         await asyncio.to_thread(old.stop)
         await initialize_camera_worker(CameraRecord(**updated))

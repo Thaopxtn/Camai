@@ -490,3 +490,23 @@ h1, h2, h3, p { margin-top: 0; }
 #queue-container img,
 .event-scene img,
 #unread-container img { cursor: zoom-in; }
+
+/* Vùng BỎ QUA trên trang trực tiếp: chỗ có chữ in chìm mà bộ dò biển hay bắt
+   nhầm. Màu đỏ gạch chéo để phân biệt hẳn với vùng NHẬN DIỆN (.tile-roi) —
+   hai vùng có ý nghĩa ngược nhau nên không được nhìn giống nhau.
+   Tường video cố ý KHÔNG có lớp này. */
+.tile-ignore {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.tile-ignore polygon {
+  fill: rgba(251, 113, 133, .22);
+  stroke: var(--danger);
+  stroke-width: .7;
+  stroke-dasharray: 3 2;
+  vector-effect: non-scaling-stroke;
+}

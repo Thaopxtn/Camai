@@ -121,6 +121,35 @@ class CameraUpdate(StrictRequestModel):
                 raise ValueError("Toạ độ vùng phải nằm trong khoảng 0-1")
         return [[float(p[0]), float(p[1])] for p in value]
 
+    # Vùng BỎ QUA: danh sách nhiều đa giác. Bộ dò biển bắt cả chữ in chìm trên
+    # video (tên camera, đồng hồ ngày giờ) và sinh ra biển rác, nên phải khoanh
+    # những chỗ đó lại. Nhiều vùng vì chữ thường nằm rải ở vài góc.
+    # Danh sách rỗng = xoá hết vùng bỏ qua.
+    ignore_polygons: list[list[list[float]]] | None = None
+
+    @field_validator("ignore_polygons")
+    @classmethod
+    def validate_ignore_polygons(
+        cls, value: list[list[list[float]]] | None
+    ) -> list[list[list[float]]] | None:
+        if value is None or not value:
+            return value
+        if len(value) > 12:
+            raise ValueError("Tối đa 12 vùng bỏ qua")
+        ket_qua = []
+        for polygon in value:
+            if len(polygon) < 3:
+                raise ValueError("Mỗi vùng bỏ qua cần ít nhất 3 điểm")
+            if len(polygon) > 40:
+                raise ValueError("Mỗi vùng bỏ qua tối đa 40 điểm")
+            for point in polygon:
+                if len(point) != 2:
+                    raise ValueError("Mỗi điểm phải có đúng 2 giá trị [x, y]")
+                if not all(0.0 <= float(v) <= 1.0 for v in point):
+                    raise ValueError("Toạ độ vùng phải nằm trong khoảng 0-1")
+            ket_qua.append([[float(p[0]), float(p[1])] for p in polygon])
+        return ket_qua
+
 
 class CameraBulkAction(StrictRequestModel):
     """Thao tác hàng loạt trên nhiều camera đã chọn."""
@@ -145,6 +174,7 @@ class CameraPublic(BaseModel):
     longitude: float | None = None
     # None = chưa đặt riêng, worker dùng mặc định nửa dưới khung hình.
     roi_polygon: list[list[float]] | None = None
+    ignore_polygons: list[list[list[float]]] | None = None
 
 
 def _parse_roi(raw: Any) -> list[list[float]] | None:
@@ -158,6 +188,26 @@ def _parse_roi(raw: Any) -> list[list[float]] | None:
     if not isinstance(points, list) or len(points) < 3:
         return None
     return [[float(p[0]), float(p[1])] for p in points if len(p) == 2]
+
+
+def _parse_ignore(raw: Any) -> list[list[list[float]]] | None:
+    """Danh sách vùng bỏ qua, lưu dạng chuỗi JSON. Hỏng thì coi như chưa đặt."""
+    if not raw:
+        return None
+    try:
+        groups = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(groups, list):
+        return None
+    ket_qua = []
+    for polygon in groups:
+        if not isinstance(polygon, list) or len(polygon) < 3:
+            continue
+        ket_qua.append(
+            [[float(p[0]), float(p[1])] for p in polygon if len(p) == 2]
+        )
+    return ket_qua or None
 
 
 def camera_to_public(camera: dict[str, Any]) -> dict[str, Any]:
@@ -180,4 +230,5 @@ def camera_to_public(camera: dict[str, Any]) -> dict[str, Any]:
         latitude=camera.get("latitude"),
         longitude=camera.get("longitude"),
         roi_polygon=_parse_roi(camera.get("roi_polygon")),
+        ignore_polygons=_parse_ignore(camera.get("ignore_polygons")),
     ).model_dump()

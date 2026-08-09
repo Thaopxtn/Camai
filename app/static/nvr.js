@@ -504,7 +504,16 @@ if (openMapBtn)
    Toạ độ lưu theo TỈ LỆ 0-1 của khung hình, không theo pixel: camera đổi độ
    phân giải hay đường ống đổi bề ngang chụp thì vùng vẫn đúng chỗ. */
 const DEFAULT_ROI = [[0, 0.4], [1, 0.4], [1, 1], [0, 1]];
-const roiState = { cameraId: null, points: [], ratio: 9 / 16 };
+// mode: 'detect' = vùng NHẬN DIỆN (một đa giác), 'ignore' = vùng BỎ QUA
+// (NHIỀU đa giác — chữ in chìm thường nằm rải ở vài góc: tên camera một chỗ,
+// đồng hồ ngày giờ một chỗ khác).
+const roiState = {
+  cameraId: null,
+  points: [],
+  ratio: 9 / 16,
+  mode: "detect",
+  ignoreGroups: [],
+};
 
 function openRoiEditor(cameraId) {
   const camera = nvrState.cameras.find((c) => c.id === cameraId);
@@ -513,7 +522,12 @@ function openRoiEditor(cameraId) {
 
   roiState.cameraId = cameraId;
   roiState.points = (camera.roi_polygon || []).map((p) => [p[0], p[1]]);
-  document.querySelector("#roi-title").textContent = `Vùng nhận diện — ${camera.name}`;
+  roiState.ignoreGroups = (camera.ignore_polygons || []).map((g) =>
+    g.map((p) => [p[0], p[1]]),
+  );
+  roiState.mode = "detect";
+  applyRoiMode();
+  document.querySelector("#roi-title").textContent = `Vùng — ${camera.name}`;
 
   const image = document.querySelector("#roi-image");
   const loading = document.querySelector("#roi-loading");
@@ -550,12 +564,79 @@ function roiCanvasSize() {
   return { canvas, width: rect.width || 1, height: rect.height || 1 };
 }
 
+function applyRoiMode() {
+  const laBoQua = roiState.mode === "ignore";
+  document.querySelector("#roi-mode-detect").classList.toggle("is-active", !laBoQua);
+  document.querySelector("#roi-mode-ignore").classList.toggle("is-active", laBoQua);
+  document.querySelector("#roi-mode-detect").setAttribute("aria-pressed", String(!laBoQua));
+  document.querySelector("#roi-mode-ignore").setAttribute("aria-pressed", String(laBoQua));
+  document.querySelector("#roi-autodetect-btn").hidden = !laBoQua;
+  document.querySelector("#roi-commit-btn").hidden = !laBoQua;
+  // "Dùng mặc định" chỉ có nghĩa với vùng nhận diện; vùng bỏ qua không có mặc
+  // định nào cả — không có chữ in chìm thì đúng là không cần vùng nào.
+  document.querySelector("#roi-default-btn").hidden = laBoQua;
+  drawRoi();
+}
+
+function drawRoiIgnore(ctx, width, height) {
+  // Các vùng ĐÃ CHỐT: tô đỏ gạch chéo, khác hẳn vùng nhận diện màu lam, vì
+  // hai thứ có ý nghĩa ngược nhau.
+  roiState.ignoreGroups.forEach((group) => {
+    const px = group.map(([x, y]) => [x * width, y * height]);
+    ctx.beginPath();
+    px.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.closePath();
+    ctx.fillStyle = "rgba(251, 113, 133, 0.28)";
+    ctx.fill();
+    ctx.strokeStyle = "#fb7185";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  });
+
+  // Vùng ĐANG VẼ dở.
+  const dangVe = roiState.points.map(([x, y]) => [x * width, y * height]);
+  if (dangVe.length) {
+    ctx.beginPath();
+    dangVe.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    if (dangVe.length >= 3) ctx.closePath();
+    ctx.strokeStyle = "#f7b955";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "#f7b955";
+    dangVe.forEach(([x, y], i) => {
+      ctx.beginPath();
+      ctx.arc(x, y, i === dangVe.length - 1 ? 7 : 5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  const note = document.querySelector("#roi-note");
+  const soVung = roiState.ignoreGroups.length;
+  if (roiState.points.length) {
+    note.innerHTML = `Đang vẽ vùng mới: <strong>${roiState.points.length}</strong> đỉnh. Đủ 3 đỉnh thì bấm <strong>Xong vùng này</strong> để chốt.`;
+  } else if (soVung) {
+    note.innerHTML = `Có <strong>${soVung}</strong> vùng bỏ qua. Biển đọc được bên trong các vùng này sẽ bị vứt — dùng để loại chữ in chìm như tên camera và đồng hồ ngày giờ.`;
+  } else {
+    note.innerHTML =
+      "Chưa có vùng bỏ qua nào. Bấm <strong>Tự dò chữ</strong> để máy tìm chữ in chìm trên video, hoặc bấm lên ảnh để tự khoanh.";
+  }
+  document.querySelector("#roi-save-btn").disabled =
+    roiState.points.length > 0 && roiState.points.length < 3;
+}
+
 function drawRoi() {
   const { canvas, width, height } = roiCanvasSize();
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, width, height);
+
+  if (roiState.mode === "ignore") {
+    drawRoiIgnore(ctx, width, height);
+    return;
+  }
 
   const points = roiState.points.length ? roiState.points : DEFAULT_ROI;
   const dùngMặcĐịnh = roiState.points.length === 0;
@@ -627,7 +708,71 @@ const roiClearBtn = document.querySelector("#roi-clear-btn");
 if (roiClearBtn)
   roiClearBtn.addEventListener("click", () => {
     roiState.points = [];
+    // Ở chế độ bỏ qua, "Vẽ lại" phải xoá cả các vùng đã chốt — nếu chỉ xoá
+    // vùng đang vẽ dở thì bấm xong người dùng vẫn thấy y nguyên như cũ.
+    if (roiState.mode === "ignore") roiState.ignoreGroups = [];
     drawRoi();
+  });
+
+const roiModeDetect = document.querySelector("#roi-mode-detect");
+if (roiModeDetect)
+  roiModeDetect.addEventListener("click", () => {
+    if (roiState.mode === "detect") return;
+    roiState.mode = "detect";
+    const camera = nvrState.cameras.find((c) => c.id === roiState.cameraId);
+    roiState.points = ((camera && camera.roi_polygon) || []).map((p) => [p[0], p[1]]);
+    applyRoiMode();
+  });
+
+const roiModeIgnore = document.querySelector("#roi-mode-ignore");
+if (roiModeIgnore)
+  roiModeIgnore.addEventListener("click", () => {
+    if (roiState.mode === "ignore") return;
+    roiState.mode = "ignore";
+    roiState.points = [];
+    applyRoiMode();
+  });
+
+const roiCommitBtn = document.querySelector("#roi-commit-btn");
+if (roiCommitBtn)
+  roiCommitBtn.addEventListener("click", () => {
+    if (roiState.points.length < 3) {
+      showToast("Vùng cần ít nhất 3 đỉnh.", true);
+      return;
+    }
+    roiState.ignoreGroups.push(roiState.points);
+    roiState.points = [];
+    drawRoi();
+  });
+
+const roiAutoBtn = document.querySelector("#roi-autodetect-btn");
+if (roiAutoBtn)
+  roiAutoBtn.addEventListener("click", async () => {
+    roiAutoBtn.disabled = true;
+    const cu = roiAutoBtn.textContent;
+    // Mất ~6 giây: phải lấy nhiều khung CÁCH NHAU mới phân biệt được chữ in
+    // chìm (đứng yên) với biển số (di chuyển).
+    roiAutoBtn.textContent = "Đang dò…";
+    try {
+      const res = await request(
+        `/api/cameras/${roiState.cameraId}/detect-text-regions`,
+        { method: "POST" },
+      );
+      const vung = res.regions || [];
+      if (!vung.length) {
+        showToast("Không tìm thấy chữ in chìm nào trên video.");
+      } else {
+        roiState.ignoreGroups = vung;
+        roiState.points = [];
+        drawRoi();
+        showToast(`Dò được ${vung.length} vùng chữ. Xem lại rồi bấm Lưu vùng.`);
+      }
+    } catch (err) {
+      showToast("Không dò được: " + err.message, true);
+    } finally {
+      roiAutoBtn.disabled = false;
+      roiAutoBtn.textContent = cu;
+    }
   });
 
 const roiDefaultBtn = document.querySelector("#roi-default-btn");
@@ -640,6 +785,32 @@ if (roiSaveBtn) roiSaveBtn.addEventListener("click", () => saveRoi(roiState.poin
 async function saveRoi(points) {
   if (!roiState.cameraId) return;
   if (points.length > 0 && points.length < 3) return;
+
+  if (roiState.mode === "ignore") {
+    // Vùng đang vẽ dở mà đủ đỉnh thì chốt luôn, đừng bắt người dùng nhớ bấm
+    // "Xong vùng này" rồi lặng lẽ nuốt mất công vẽ của họ.
+    const groups = roiState.points.length >= 3
+      ? [...roiState.ignoreGroups, roiState.points]
+      : roiState.ignoreGroups;
+    try {
+      await request(`/api/cameras/${roiState.cameraId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ignore_polygons: groups }),
+      });
+      showToast(
+        groups.length
+          ? `Đã lưu ${groups.length} vùng bỏ qua, camera đang khởi động lại để áp dụng.`
+          : "Đã xoá hết vùng bỏ qua.",
+      );
+      document.querySelector("#roi-modal").close();
+      await loadNvrs();
+    } catch (err) {
+      showToast("Lỗi lưu vùng bỏ qua: " + err.message, true);
+    }
+    return;
+  }
+
   try {
     await request(`/api/cameras/${roiState.cameraId}`, {
       method: "PUT",

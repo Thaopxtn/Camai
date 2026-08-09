@@ -74,6 +74,24 @@ function roiPolygonMarkup(camera) {
     preserveAspectRatio="none" ${state.showRoi ? "" : "hidden"}><polygon points="${pairs}" /></svg>`;
 }
 
+// Vùng BỎ QUA: chỗ có chữ in chìm (tên camera, đồng hồ) mà bộ dò biển hay bắt
+// nhầm thành biển số. Chỉ vẽ ở trang TRỰC TIẾP — tường video cố ý không có,
+// vì tường là để nhìn hình trên màn lớn, không phải để chỉnh cấu hình.
+function ignorePolygonMarkup(camera) {
+  const groups = Array.isArray(camera.ignore_polygons)
+    ? camera.ignore_polygons.filter((p) => Array.isArray(p) && p.length >= 3)
+    : [];
+  if (!groups.length) return "";
+  const shapes = groups
+    .map(
+      (points) =>
+        `<polygon points="${points.map(([x, y]) => `${x * 100},${y * 100}`).join(" ")}" />`,
+    )
+    .join("");
+  return `<svg class="tile-ignore" viewBox="0 0 100 100" preserveAspectRatio="none"
+    ${state.showRoi ? "" : "hidden"}>${shapes}</svg>`;
+}
+
 
 const elements = {
   aiToggle: document.querySelector("#ai-toggle"),
@@ -728,6 +746,7 @@ async function loadCameras() {
         <div class="video-stage">
           ${videoStage}
           ${roiPolygonMarkup(cam)}
+          ${ignorePolygonMarkup(cam)}
           <div class="tracking-container" id="tracking-${escapeHtml(cam.id)}" aria-hidden="true">
             <div class="tracking-summary is-idle">Đang chờ dữ liệu AI</div>
           </div>
@@ -913,7 +932,7 @@ if (showRoiBtn)
     saveViewPrefs();
     // Chỉ ẩn/hiện lớp phủ, KHÔNG vẽ lại danh sách: vẽ lại thay mới iframe nên
     // mọi luồng video sẽ nháy một lượt.
-    document.querySelectorAll(".tile-roi").forEach((svg) => {
+    document.querySelectorAll(".tile-roi, .tile-ignore").forEach((svg) => {
       svg.hidden = !state.showRoi;
     });
   });
