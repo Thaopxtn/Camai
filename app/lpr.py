@@ -51,6 +51,7 @@ class LprEngine:
         self._next_ticket = 0
         self._serving_ticket = 0
         self._thread_stats = threading.local()
+        self._thread_seen = threading.local()
         self.provider = "uninitialized"
         self.last_error: str | None = None
 
@@ -180,9 +181,23 @@ class LprEngine:
                 self._predict_condition.notify_all()
 
         predictions: list[PlatePrediction] = []
+        # Hộp biển ĐÃ NHÌN THẤY nhưng không ra được chuỗi hợp lệ. Trước đây bị
+        # vứt hoàn toàn, nhưng nó trả lời được một câu quan trọng: ảnh cắt này
+        # CÓ biển số hay không. Camera đặt chéo nên ảnh xe to nhất thường lại
+        # là ảnh không nhìn thấy biển; muốn chọn ảnh xem trước tử tế thì phải
+        # biết khung nào có biển, chứ không phải khung nào xe to.
+        seen_boxes: list[tuple[int, int, int, int]] = []
+
+        def _ghi_hop(detection: Any) -> None:
+            if detection is None or detection.bounding_box is None:
+                return
+            b = detection.bounding_box
+            seen_boxes.append((int(b.x1), int(b.y1), int(b.x2), int(b.y2)))
+
         for result in results:
             ocr = result.ocr
             if ocr is None or not ocr.text:
+                _ghi_hop(result.detection)
                 continue
 
             raw_confidence = ocr.confidence
@@ -199,6 +214,7 @@ class LprEngine:
                 # biết bộ lọc đang ăn biển thật hay ăn rác. Ghi lại để còn đo
                 # được; DEBUG nên bình thường không ra log.
                 LOGGER.debug("LOAI_BO_DINH_DANG %s", plate or "<rong>")
+                _ghi_hop(result.detection)
                 continue
 
             detection = result.detection
@@ -218,5 +234,15 @@ class LprEngine:
                     region=getattr(ocr, "region", None),
                 )
             )
+        self._thread_seen.value = seen_boxes
         return predictions
+
+    def last_seen_plate_boxes(self) -> list[tuple[int, int, int, int]]:
+        """Hộp biển nhìn thấy ở lần predict gần nhất TRÊN CHÍNH LUỒNG NÀY.
+
+        Chỉ gồm những hộp KHÔNG ra được chuỗi hợp lệ — hộp đọc được đã nằm
+        trong giá trị trả về của predict(). Cùng kiểu cục-bộ-theo-luồng như
+        last_call_stats(), nên phải đọc ngay sau predict() trên cùng luồng.
+        """
+        return list(getattr(self._thread_seen, "value", []))
 

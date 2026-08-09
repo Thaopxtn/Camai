@@ -1444,6 +1444,32 @@ class RecognitionWorker:
             return "", sharpness
         return base64.b64encode(encoded.tobytes()).decode("ascii"), sharpness
 
+    @staticmethod
+    def _encode_preview_image(crop_bgr: np.ndarray) -> tuple[str, float]:
+        """Mã hoá một ảnh ĐÃ CẮT SẴN (không tự cắt lại) -> (base64, độ nét).
+
+        Dùng cho ảnh cắt đi qua OCR: nó vốn đã là hộp xe kèm 15% lề, cắt thêm
+        lần nữa có thể xén mất chính cái biển vừa nhìn thấy.
+        """
+        if crop_bgr is None or crop_bgr.size == 0:
+            return "", 0.0
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        preview = crop_bgr
+        if crop_bgr.shape[1] > 480:
+            scale = 480 / crop_bgr.shape[1]
+            preview = cv2.resize(
+                crop_bgr,
+                (480, max(1, int(crop_bgr.shape[0] * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, encoded = cv2.imencode(
+            ".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 78]
+        )
+        if not ok:
+            return "", sharpness
+        return base64.b64encode(encoded.tobytes()).decode("ascii"), sharpness
+
     def _collect_unrecognized_vehicles(
         self,
         frame_bgr: np.ndarray,
@@ -1479,10 +1505,29 @@ class RecognitionWorker:
                 )
                 if not thumbnail:
                     continue
+                # Giữ lại LỊCH SỬ ảnh chứ không chỉ ảnh to nhất. Không tốn
+                # thêm CPU: các ảnh này vốn đã được mã hoá ở những khung trước
+                # rồi bị vứt đi. Chỉ tốn bộ nhớ (~45KB mỗi ảnh sau base64),
+                # nên chặn ở 5 khung — đủ để thấy xe tiến lại gần dần mà không
+                # phình theo số xe đang bám.
+                frames = (
+                    previous["frames"]
+                    if previous is not None and "frames" in previous
+                    else collections.deque(maxlen=5)
+                )
+                frames.append(
+                    {
+                        "thumbnail": thumbnail,
+                        "sharpness": round(sharpness, 1),
+                        "width": int(max(0, box[2] - box[0])),
+                        "captured_at": epoch_to_utc(captured_at),
+                    }
+                )
                 self._vehicle_previews[track_key] = {
                     "area": area,
                     "sharpness": sharpness,
                     "thumbnail": thumbnail,
+                    "frames": frames,
                     "category": obj.get("category", "Xe"),
                     "score": score,
                     "best_score": max(
@@ -1530,13 +1575,21 @@ class RecognitionWorker:
                     {
                         "id": f"veh-{self.camera.id[:8]}-{track.track_id}",
                         "track_code": f"V{track.track_id:04d}",
-                        "thumbnail": preview["thumbnail"],
+                        # Ưu tiên khung CÓ BIỂN. Khung xe to nhất thường là lúc
+                        # xe đã đi ngang qua và biển quay đi mất, nên nó là ảnh
+                        # đẹp mà vô dụng cho người cần đọc biển bằng mắt.
+                        "thumbnail": preview.get("plate_thumbnail")
+                        or preview["thumbnail"],
+                        "has_plate_view": bool(preview.get("plate_thumbnail")),
                         "category": preview["category"],
                         "score": round(
                             float(preview.get("best_score", 0.0)) * 100.0, 1
                         ),
                         "track_hits": track.hits,
-                        "sharpness": round(preview["sharpness"], 1),
+                        "sharpness": round(
+                            preview.get("plate_sharpness", preview["sharpness"]),
+                            1,
+                        ),
                         "first_seen_at": epoch_to_utc(track.first_seen_at),
                         "last_seen_at": epoch_to_utc(track.last_seen_at),
                         "queued_at": epoch_to_utc(track.last_seen_at),
@@ -1593,6 +1646,76 @@ class RecognitionWorker:
                     ):
                         track.plate_seen = True
                         break
+
+    def note_plate_sightings(
+        self,
+        seen_boxes: list[tuple[int, int, int, int]],
+        crop_bgr: np.ndarray,
+        crop_origin: tuple[int, int],
+        captured_at: float,
+    ) -> None:
+        """Giữ ảnh cắt NÀO CÓ BIỂN làm ảnh xem trước, thay vì ảnh xe to nhất.
+
+        Camera đặt chéo nên khung xe to nhất thường là lúc xe đã đi ngang qua
+        và biển quay đi mất; ảnh có biển lại là một khung trước đó, xe nhỏ hơn.
+        Chọn theo diện tích xe vì thế hay ra đúng cái ảnh vô dụng.
+
+        `seen_boxes` là hộp biển bộ dò NHÌN THẤY nhưng OCR không ra chuỗi hợp
+        lệ — chính là những xe rơi vào danh sách "không đọc được biển". Trong
+        số các khung có biển, giữ khung có BIỂN to nhất (không phải xe to nhất).
+        """
+        if not seen_boxes or crop_bgr is None or crop_bgr.size == 0:
+            return
+        # Bộ dò biển bắt cả CHỮ IN CHÌM trên video: tên camera và đồng hồ ngày
+        # giờ. Đo được trong 6 phút: "TIUYCIIG02" (THUY CHIEN 02), "MEED1MMT"
+        # (MEDIAMART), "20802170" (dấu vết ngày giờ). Nhận nhầm mấy dòng đó làm
+        # biển sẽ chọn ra đúng cái ảnh vô dụng — thứ mà hàm này sinh ra để tránh.
+        # Lọc theo TỈ LỆ CẠNH: biển VN nằm khoảng 1,3 (xe máy 2 hàng) đến 5,5
+        # (ô tô 1 hàng), còn dòng chữ in chìm dài và mỏng hơn hẳn.
+        hop_hop_le = []
+        for b in seen_boxes:
+            w = max(0, b[2] - b[0])
+            h = max(0, b[3] - b[1])
+            if w <= 0 or h <= 0:
+                continue
+            if not 1.3 <= w / h <= 5.5:
+                continue
+            hop_hop_le.append(w * h)
+        if not hop_hop_le:
+            return
+        dien_tich = max(hop_hop_le)
+        if dien_tich <= 0:
+            return
+        ox, oy = crop_origin
+        h, w = crop_bgr.shape[:2]
+        tam = (ox + w / 2.0, oy + h / 2.0)
+        tolerance = max(
+            1.0, getattr(self.settings, "ai_full_scan_interval_seconds", 2.0)
+        )
+        with self._vehicle_lock:
+            candidates = list(self._vehicle_tracker.live_tracks())
+            candidates.extend(
+                entry["track"] for entry in self._pending_unrecognized
+            )
+            for track in candidates:
+                if track.plate_seen:
+                    continue
+                if not track.contains_point_at(
+                    tam, captured_at, time_tolerance=tolerance
+                ):
+                    continue
+                preview = self._vehicle_previews.get(track.track_id)
+                if preview is None:
+                    return
+                if dien_tich <= float(preview.get("plate_area", 0.0)):
+                    return
+                thumbnail, sharpness = self._encode_preview_image(crop_bgr)
+                if not thumbnail:
+                    return
+                preview["plate_area"] = float(dien_tich)
+                preview["plate_thumbnail"] = thumbnail
+                preview["plate_sharpness"] = sharpness
+                return
 
     def get_unrecognized_snapshot(self) -> list[dict[str, Any]]:
         with self._vehicle_lock:
@@ -1904,6 +2027,23 @@ class RecognitionWorker:
                     except (KeyError, TypeError, ValueError):
                         frame_epoch = 0.0
                 self.note_plate_positions(predictions, frame_epoch)
+                # Hộp biển NHÌN THẤY mà không đọc ra chuỗi hợp lệ: đúng những
+                # xe sắp vào danh sách "không đọc được biển". Phải đọc ngay ở
+                # đây vì giá trị này cục bộ theo luồng của lần predict vừa rồi.
+                try:
+                    seen_boxes = self.processor.engine.last_seen_plate_boxes()
+                except AttributeError:
+                    seen_boxes = []
+                if seen_boxes:
+                    self.note_plate_sightings(
+                        seen_boxes,
+                        roi_frame,
+                        (
+                            int(item.get("roi_x_offset", 0)),
+                            int(item.get("roi_y_offset", 0)),
+                        ),
+                        frame_epoch,
+                    )
                 
                 with self._status_lock:
                     item["status"] = f"Hoàn thành ({int((t1-t0)*1000)}ms)"

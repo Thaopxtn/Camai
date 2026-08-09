@@ -57,7 +57,16 @@ def _server_main(
 
     Cả nhận diện xe và đọc biển số đều ở đây để dùng chung một GPU context.
     """
-    logging.basicConfig(level=logging.INFO)
+    # Tiến trình con spawn ra KHÔNG chạy qua main.py nên phải tự đọc LOG_LEVEL,
+    # nếu không thì bật DEBUG ở ngoài mà log trong này vẫn im (chính chỗ có
+    # thông tin về biển bị bộ lọc loại).
+    import os
+
+    logging.basicConfig(
+        level=getattr(
+            logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO
+        )
+    )
 
     slots = [shared_memory.SharedMemory(name=name) for name in slot_names]
     # Mỗi tiến trình chỉ nạp mô hình nó phục vụ. Nạp cả hai ở MỌI tiến trình
@@ -95,17 +104,24 @@ def _server_main(
                 if kind == KIND_PLATE:
                     if lpr is None:
                         raise RuntimeError("Tiến trình này không phục vụ OCR")
-                    payload = [
-                        (
-                            p.plate,
-                            p.display_plate,
-                            p.ocr_confidence,
-                            p.detection_confidence,
-                            p.box,
-                            p.region,
-                        )
-                        for p in lpr.predict(frame)
-                    ]
+                    ket_qua = lpr.predict(frame)
+                    # Kèm cả hộp biển NHÌN THẤY mà không đọc ra chuỗi hợp lệ.
+                    # Phải lấy NGAY sau predict và trên cùng luồng này, vì nó
+                    # là giá trị cục bộ theo luồng.
+                    payload = {
+                        "plates": [
+                            (
+                                p.plate,
+                                p.display_plate,
+                                p.ocr_confidence,
+                                p.detection_confidence,
+                                p.box,
+                                p.region,
+                            )
+                            for p in ket_qua
+                        ],
+                        "seen": lpr.last_seen_plate_boxes(),
+                    }
                 else:
                     if detector is None:
                         raise RuntimeError("Tiến trình này không phục vụ xe")
@@ -213,6 +229,9 @@ class RemoteVehicleDetector:
         self._ready = False
         self._closed = False
         self._thread_stats = threading.local()
+        # Cục bộ theo luồng: nhiều luồng camera dùng CHUNG một instance này,
+        # để trên self thì luồng sau ghi đè kết quả của luồng trước.
+        self._thread_seen = threading.local()
 
         self._reader = threading.Thread(
             target=self._drain_results, name="vehicle-remote-reader", daemon=True
@@ -308,6 +327,15 @@ class RemoteVehicleDetector:
     def predict_plates(self, frame_bgr: np.ndarray) -> list[Any]:
         from .lpr import PlatePrediction
 
+        payload = self._submit(frame_bgr, KIND_PLATE)
+        # Mục hàng đợi ghi từ phiên bản CŨ vẫn là list phẳng; giữ đường lui để
+        # lần nâng cấp đầu tiên không làm chết các mục đang chờ trên đĩa.
+        if isinstance(payload, dict):
+            rows = payload.get("plates") or []
+            self._thread_seen.value = [tuple(b) for b in (payload.get("seen") or [])]
+        else:
+            rows = payload or []
+            self._thread_seen.value = []
         return [
             PlatePrediction(
                 plate=plate,
@@ -324,8 +352,12 @@ class RemoteVehicleDetector:
                 detection_confidence,
                 box,
                 region,
-            ) in self._submit(frame_bgr, KIND_PLATE)
+            ) in rows
         ]
+
+    def last_seen_plate_boxes(self) -> list[tuple[int, int, int, int]]:
+        """Hộp biển nhìn thấy nhưng không đọc ra chuỗi hợp lệ, ở lần gọi gần nhất."""
+        return list(getattr(self._thread_seen, "value", []))
 
     # --- Nội bộ ---
 

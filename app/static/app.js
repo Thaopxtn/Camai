@@ -1085,7 +1085,7 @@ async function pollQueue() {
           const div = document.createElement('div');
           div.style.cssText = "flex-shrink: 0; width: 100%; border-radius: 8px; overflow: hidden; background: #000; border: 1px solid #27272a; display: flex; flex-direction: column; position: relative;";
           div.innerHTML = `
-            <img style="width: 100%; height: auto; display: block; aspect-ratio: 16/9; object-fit: cover;" />
+            <img style="width: 100%; height: auto; display: block; aspect-ratio: 16/9; object-fit: cover; cursor: zoom-in;" />
             <div class="badge-container"></div>
             <div class="info-container" style="padding: 6px; font-size: 13px; text-align: center; background: #111827; font-weight: 500;">
               <div class="cam-name" style="color: #fff; font-size: 11px; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div>
@@ -1241,33 +1241,68 @@ function resetLightbox() {
   updateTransform();
 }
 
+// Ba nơi có ảnh bấm xem được: hàng chờ, ảnh kết quả, xe không đọc được biển.
+const LIGHTBOX_SOURCES =
+  "#queue-container img, .event-scene img, #unread-container img";
+
+function openLightbox(src) {
+  lightboxImg.src = src;
+  resetLightbox();
+  lightbox.classList.add("show");
+}
+
+function closeLightbox() {
+  lightbox.classList.remove("show");
+  lightbox.classList.remove("is-dragging");
+  isDragging = false;
+}
+
 document.addEventListener("click", (e) => {
-  // Open lightbox when clicking an event image, or an unrecognized vehicle
-  const eventImg =
-    e.target.closest(".event-scene img") || e.target.closest("#unread-container img");
-  if (eventImg && eventImg.getAttribute("src")) {
-    lightboxImg.src = eventImg.src;
-    resetLightbox();
-    lightbox.classList.add("show");
+  if (e.target.closest(".lightbox-close") || e.target === lightbox) {
+    closeLightbox();
+    return;
   }
-  
-  // Close lightbox when clicking outside the image or on close button
-  if (e.target.closest(".lightbox-close") || (e.target === lightbox)) {
-    lightbox.classList.remove("show");
-  }
+  const img = e.target.closest(LIGHTBOX_SOURCES);
+  if (img && img.getAttribute("src")) openLightbox(img.src);
 });
 
-lightboxImg.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  const zoomIntensity = 0.1;
-  const oldScale = scale;
-  scale += e.deltaY < 0 ? zoomIntensity : -zoomIntensity;
-  scale = Math.max(0.5, Math.min(scale, 10)); // limit scale
-  updateTransform();
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && lightbox.classList.contains("show")) closeLightbox();
 });
+
+// Bấm đúp để đặt lại — sau khi phóng to sâu rất dễ lạc, cuộn ngược về mệt hơn.
+lightboxImg.addEventListener("dblclick", (e) => {
+  e.preventDefault();
+  resetLightbox();
+});
+
+lightboxImg.addEventListener(
+  "wheel",
+  (e) => {
+    e.preventDefault();
+    const truoc = scale;
+    // Nhân theo tỉ lệ chứ không cộng: cộng cố định 0,1 làm bước nhảy ở mức
+    // phóng to cao bé tí còn ở mức thấp thì giật.
+    const sau = Math.max(1, Math.min(truoc * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 16));
+    if (sau === truoc) return;
+    // Neo phép phóng vào CON TRỎ, không phải tâm ảnh. Phóng quanh tâm sẽ đẩy
+    // biển số ra khỏi màn hình đúng lúc đang muốn nhìn nó.
+    const r = lightboxImg.getBoundingClientRect();
+    const cx = e.clientX - (r.left + r.width / 2);
+    const cy = e.clientY - (r.top + r.height / 2);
+    const k = sau / truoc;
+    translateX += cx - cx * k;
+    translateY += cy - cy * k;
+    scale = sau;
+    updateTransform();
+  },
+  { passive: false },
+);
 
 lightboxImg.addEventListener("mousedown", (e) => {
+  e.preventDefault();
   isDragging = true;
+  lightbox.classList.add("is-dragging");
   startX = e.clientX - translateX;
   startY = e.clientY - translateY;
 });
@@ -1281,7 +1316,52 @@ document.addEventListener("mousemove", (e) => {
 
 document.addEventListener("mouseup", () => {
   isDragging = false;
+  lightbox.classList.remove("is-dragging");
 });
+
+// Cảm ứng: một ngón để kéo, hai ngón để phóng. Không có phần này thì trên
+// điện thoại/máy tính bảng chỉ xem được ảnh vừa màn hình.
+let chamTruoc = null;
+
+function khoangCach(t) {
+  return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+}
+
+lightboxImg.addEventListener(
+  "touchstart",
+  (e) => {
+    const t = e.touches;
+    chamTruoc =
+      t.length === 2
+        ? { d: khoangCach(t), x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 }
+        : { x: t[0].clientX, y: t[0].clientY };
+  },
+  { passive: true },
+);
+
+lightboxImg.addEventListener(
+  "touchmove",
+  (e) => {
+    if (!chamTruoc) return;
+    e.preventDefault();
+    const t = e.touches;
+    if (t.length === 2 && chamTruoc.d) {
+      const d = khoangCach(t);
+      const truoc = scale;
+      scale = Math.max(1, Math.min(truoc * (d / chamTruoc.d), 16));
+      chamTruoc.d = d;
+    } else if (t.length === 1) {
+      translateX += t[0].clientX - chamTruoc.x;
+      translateY += t[0].clientY - chamTruoc.y;
+      chamTruoc.x = t[0].clientX;
+      chamTruoc.y = t[0].clientY;
+    }
+    updateTransform();
+  },
+  { passive: false },
+);
+
+lightboxImg.addEventListener("touchend", () => { chamTruoc = null; }, { passive: true });
 
 document.getElementById('open-timeline-btn').addEventListener('click', async () => {
   document.getElementById('timeline-modal').showModal();
