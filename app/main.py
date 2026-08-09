@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import subprocess
 from contextlib import asynccontextmanager
 from datetime import datetime, time, timedelta, timezone
@@ -47,8 +48,15 @@ from .nvr_discovery import (
 from .playback import nvr_live_source, register_go2rtc_stream, remove_go2rtc_stream
 
 
+# Mức log đặt được từ ngoài (LOG_LEVEL=DEBUG) — có những thứ chỉ đo được khi
+# bật DEBUG, ví dụ đếm chuỗi bị bộ lọc định dạng biển vứt bỏ trong lpr.py.
+# Trước đây mức này bị đóng cứng ở INFO nên các log DEBUG là mã chết.
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(
+        logging,
+        os.environ.get("LOG_LEVEL", "INFO").upper(),
+        logging.INFO,
+    ),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)

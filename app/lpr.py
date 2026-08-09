@@ -195,6 +195,10 @@ class LprEngine:
 
             plate = normalize_plate(ocr.text)
             if not is_plausible_plate(plate, vietnam_only=self.vietnam_only):
+                # Trước đây loại bỏ HOÀN TOÀN im lặng, nên không có cách nào
+                # biết bộ lọc đang ăn biển thật hay ăn rác. Ghi lại để còn đo
+                # được; DEBUG nên bình thường không ra log.
+                LOGGER.debug("LOAI_BO_DINH_DANG %s", plate or "<rong>")
                 continue
 
             detection = result.detection
