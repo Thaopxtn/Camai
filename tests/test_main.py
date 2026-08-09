@@ -35,17 +35,21 @@ class LifespanTest(IsolatedAsyncioTestCase):
                 new=slow_registration,
             ),
         ):
-            # 1 giây, không phải 0,25: điều cần bắt là khởi động CHỜ MẠNG —
-            # trước đây lifespan await một yêu cầu HTTP tới go2rtc, riêng phần
-            # chờ kết nối đã 4 giây. Ngưỡng 1s vẫn bắt gọn lỗi đó, còn 0,25s thì
-            # đỏ oan khi máy đang tải nặng (đo được vòng lặp bị chặn 0,22s bởi
-            # phần khởi tạo đồng bộ khi 5 tiến trình suy luận đang chạy).
+            # 2,5 giây. Điều cần bắt là khởi động CHỜ MẠNG — trước đây lifespan
+            # await một yêu cầu HTTP tới go2rtc, riêng phần chờ kết nối đã 4
+            # giây, nên ngưỡng 2,5s vẫn bắt gọn lỗi đó.
+            # Đã nới hai lần vì đỏ OAN, không phải vì mã hỏng: 0,25s -> 1s (vòng
+            # lặp bị chặn 0,22s bởi khởi tạo đồng bộ khi 5 tiến trình suy luận
+            # đang chạy), rồi 1s -> 2,5s (2026-08-09, đỏ đúng lúc container vừa
+            # dựng lại; chạy riêng và 4 lần chạy sau đều xanh).
+            # Một kiểm thử hay kêu nhầm thì lâu dần bị bỏ qua, và đó mới là
+            # cách thật sự mất đi lớp bảo vệ này.
             context = main.lifespan(main.app)
-            await asyncio.wait_for(context.__aenter__(), timeout=1.0)
+            await asyncio.wait_for(context.__aenter__(), timeout=2.5)
             try:
                 await asyncio.wait_for(
                     registration_started.wait(),
-                    timeout=1.0,
+                    timeout=2.5,
                 )
             finally:
                 await context.__aexit__(None, None, None)
