@@ -698,6 +698,11 @@ class _VehicleTrack:
     box: np.ndarray
     velocity: np.ndarray
     score: float
+    # Điểm số ĐÃ LÀM MƯỢT, chỉ dùng để quyết định có VẼ hộp hay không.
+    # `score` là điểm tức thời của khung gần nhất nên tụt hẳn chỉ vì một khung
+    # yếu; lấy nó làm ngưỡng hiển thị sẽ khiến hộp nhấp nháy. Xem
+    # `min_display_score` trong VehicleTracker.
+    display_score: float = 0.0
     hits: int = 1
     missed: int = 0
     category_scores: dict[str, float] = field(default_factory=dict)
@@ -758,6 +763,7 @@ class VehicleTracker:
         min_hits: int = 2,
         max_display_missed: int = 1,
         duplicate_iou: float = 0.65,
+        min_display_score: float = 0.0,
     ) -> None:
         if max_missed_frames < 0:
             raise ValueError("max_missed_frames must be non-negative")
@@ -767,6 +773,7 @@ class VehicleTracker:
         self.min_hits = min_hits
         self.max_display_missed = max_display_missed
         self.duplicate_iou = duplicate_iou
+        self.min_display_score = min_display_score
         self._tracks: list[_VehicleTrack] = []
         self._next_track_id = 1
         # Track vừa rời khung hình ở lần update gần nhất, chờ caller thu nhận.
@@ -814,6 +821,7 @@ class VehicleTracker:
             box=np.array(detection.box, dtype=np.float32),
             velocity=np.zeros(2, dtype=np.float32),
             score=detection.score,
+            display_score=detection.score,
             category_scores={detection.category: detection.score},
         )
         self._next_track_id += 1
@@ -905,6 +913,11 @@ class VehicleTracker:
             track.velocity = track.velocity * 0.55 + movement * 0.45
             track.box = detection_box
             track.score = detection.score
+            track.display_score = (
+                detection.score
+                if track.display_score == 0.0
+                else track.display_score * 0.6 + detection.score * 0.4
+            )
             track.hits += 1
             track.missed = 0
             track.category_scores[detection.category] = (
@@ -921,6 +934,7 @@ class VehicleTracker:
                 track.box = predicted_boxes[track_index]
             track.missed += 1
             track.score *= 0.95
+            track.display_score *= 0.95
 
         for detection_index, detection in enumerate(detections):
             if detection_index in matched_detections:
@@ -958,6 +972,13 @@ class VehicleTracker:
                 continue
             if track.missed > self.max_display_missed:
                 continue
+            # Track được MỞ ở ngưỡng cao (init_confidence) nhưng sau đó chỉ cần
+            # detection yếu là nối tiếp được — cố ý, để không đứt track khi xe
+            # bị che. Cái giá là track lạc có thể bám vào nền (tường, lề đường)
+            # và trôi ở đó với điểm số rất thấp. Ngưỡng này chỉ chặn việc VẼ
+            # chúng ra; track vẫn sống để nối lại nếu xe xuất hiện trở lại.
+            if track.display_score < self.min_display_score:
+                continue
             box = self._clip_box(
                 track.box,
                 frame_width,
@@ -972,7 +993,13 @@ class VehicleTracker:
                     "box": [int(round(value)) for value in box],
                     "label": f"{track.category} #{track.track_id}",
                     "category": track.category,
-                    "score": round(float(track.score), 4),
+                    # Báo điểm ĐÃ LÀM MƯỢT, cùng đại lượng với ngưỡng
+                    # min_display_score ở trên. Trước đây báo điểm tức thời của
+                    # khung gần nhất: hộp của một chiếc xe rõ ràng vẫn nhấp
+                    # nháy xuống 5-29% chỉ vì một khung yếu, khiến người xem
+                    # tưởng nhận diện đang sai. Gate và nhãn phải nói cùng một
+                    # con số thì người dùng mới hiểu được hộp nào sắp biến mất.
+                    "score": round(float(track.display_score), 4),
                     "hits": track.hits,
                     "predicted": track.missed > 0,
                     "missed": track.missed,

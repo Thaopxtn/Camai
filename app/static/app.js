@@ -327,12 +327,24 @@ function animateTrackingOverlay(cameraId) {
     0,
     (performance.now() - connection.packetReceivedAt) / 1000,
   );
-  const maxPredictionSeconds = (
-    connection.videoLeadSeconds + TRACKING_MAX_SOURCE_AGE_SECONDS
-  );
+  // Hộp phải được đẩy tới trước đúng bằng KHOẢNG THỜI GIAN nó bị chậm so với
+  // khung hình đang hiển thị, không hơn:
+  //     độ trễ đường AI (chụp -> xử lý xong)  +  thời gian gói đã nằm ở đây
+  //   - độ trễ của chính luồng video (WebRTC)
+  //
+  // Bản cũ cộng videoLeadSeconds LÊN TRÊN sourceAgeSeconds, trong khi cả hai
+  // cùng bù cho một độ trễ -> ngoại suy thừa. Đo 1.100 mẫu xe đang chạy:
+  // hộp vượt lên trước xe +88,6px (trung vị), tức thừa ~0,8 giây. Xe đứng im
+  // không lộ ra vì vận tốc bằng 0 — đúng triệu chứng người dùng báo.
+  // Bỏ phần cộng chồng: sai số trung vị còn +13,8px.
   const predictionSeconds = Math.min(
-    maxPredictionSeconds,
-    connection.videoLeadSeconds + connection.sourceAgeSeconds + elapsedSeconds,
+    TRACKING_MAX_SOURCE_AGE_SECONDS,
+    Math.max(
+      0,
+      connection.pipelineSeconds
+        + elapsedSeconds
+        - connection.videoLeadSeconds,
+    ),
   );
   container.querySelectorAll(".tracking-box").forEach((box) => {
     const velocityX = Number(box.dataset.velocityX || 0);
@@ -342,7 +354,7 @@ function animateTrackingOverlay(cameraId) {
   });
 
   connection.animationFrame = null;
-  if (predictionSeconds < maxPredictionSeconds) {
+  if (predictionSeconds < TRACKING_MAX_SOURCE_AGE_SECONDS) {
     connection.animationFrame = window.requestAnimationFrame(
       () => animateTrackingOverlay(cameraId),
     );
@@ -405,19 +417,26 @@ function renderVehicleTracking(cameraId, data) {
   const offsetX = (displayWidth - renderedWidth) / 2;
   const offsetY = (displayHeight - renderedHeight) / 2;
   const frameTimestamp = Number(data.captured_at || data.ts);
-  const sourceAgeSeconds = Number.isFinite(frameTimestamp)
-    ? Math.min(
-        TRACKING_MAX_SOURCE_AGE_SECONDS,
-        Math.max(0, Date.now() / 1000 - frameTimestamp),
-      )
-    : 0;
+  // Độ trễ của đường AI, tính bằng HIỆU HAI MỐC CÙNG PHÍA MÁY CHỦ.
+  // KHÔNG lấy Date.now() của trình duyệt trừ mốc của máy chủ: hai đồng hồ đó
+  // độc lập (máy chủ chạy trong container), lệch bao nhiêu thì hộp bị ném đi
+  // bấy nhiêu, và chỉ xe đang chuyển động mới lộ ra.
+  const processedTimestamp = Number(data.processed_at);
+  const pipelineSeconds = (
+    Number.isFinite(frameTimestamp) && Number.isFinite(processedTimestamp)
+      ? Math.min(
+          TRACKING_MAX_SOURCE_AGE_SECONDS,
+          Math.max(0, processedTimestamp - frameTimestamp),
+        )
+      : 0
+  );
   const videoLeadSeconds = Math.min(
     1,
     Math.max(0, Number(data.video_lead_seconds) || 0),
   );
   if (connection) {
     connection.packetReceivedAt = performance.now();
-    connection.sourceAgeSeconds = sourceAgeSeconds;
+    connection.pipelineSeconds = pipelineSeconds;
     connection.videoLeadSeconds = videoLeadSeconds;
   }
   const existing = new Map(
@@ -563,7 +582,7 @@ function connectCameraTracking(cameraId) {
     motion: new Map(),
     packetReceivedAt: performance.now(),
     videoLeadSeconds: 0,
-    sourceAgeSeconds: 0,
+    pipelineSeconds: 0,
     retryTimer: null,
     staleTimer: null,
     socket: null,

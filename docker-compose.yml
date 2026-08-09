@@ -51,11 +51,40 @@ services:
       # (1920x1080x3 = 6,2MB so với 2,7MB) và băng thông PCIe khi tải khung
       # từ GPU về.
       AI_CAPTURE_WIDTH: "1920"
-      # ĐÃ THỬ PLATE_INFERENCE_PROCESSES=3 — KHÔNG GIỮ. Tăng lên 3 khi hàng đợi
-      # OCR đang phình, nhưng đo sạch thì hàng đợi vẫn dao động 51-102 (trễ
-      # 5-10 giây): thêm tiến trình KHÔNG sửa được. Thứ thực sự sửa là bỏ mục
-      # chờ quá cũ (ai_queue_max_item_age_seconds). Giữ 2 để khỏi tốn thêm
-      # ~1,1GB RAM cho một tiến trình không giải quyết vấn đề.
+      # 3 tiến trình OCR. Lần thử TRƯỚC bị bỏ vì "hàng đợi vẫn 51-102", nhưng
+      # đó là đánh giá bằng chỉ số SAI (độ dài hàng đợi thay vì sản lượng) và
+      # ở thời điểm CHƯA có bỏ mục quá cũ (ai_queue_max_item_age_seconds).
+      # Đo lại sạch 2026-08-09, 8 camera, 12 lõi:
+      #   2 tiến trình: 26,0 sự kiện/phút | hàng đợi 9-55 | OCR 239-2935ms
+      #   3 tiến trình: 27,2 sự kiện/phút | hàng đợi 0-4  | OCR 231-249ms
+      # Hàng đợi RÚT VỀ 0 VÀ NẰM IM = năng lực đã vượt nhu cầu; đó là bằng
+      # chứng cấu trúc, không phụ thuộc lưu lượng xe lúc đo.
+      #
+      # Vì sao thêm tiến trình mới là cách đúng: đường ống OCR bị tuần tự hoá
+      # tuyệt đối (khoá vé trong lpr.py KHÔNG bỏ được — bỏ ra là sập
+      # cudaErrorMisalignedAddress), mỗi lần gọi xen kẽ CPU->GPU->CPU->GPU->CPU
+      # nên GPU nằm không suốt các pha CPU (đo: GPU 32-47%, CPU 449%/1200%).
+      # Chỉ tiến trình độc lập mới cho các pha đó chồng lên nhau. Đã đo và
+      # LOẠI hai cách khác: chạy nhiều luồng (khoá chặn, 6 luồng = 1 luồng) và
+      # gom lô (chỉ 1,24 lần vì bộ dò biển chạy 384x384 cho TỪNG ảnh).
+      # Giá phải trả: ~0,9GB RAM (còn dư 5,4/13,65GB nên thoải mái).
+      PLATE_INFERENCE_PROCESSES: "3"
+      # Nới hai van hạn chế số lượt đọc mỗi xe, để TIÊU phần năng lực mà tiến
+      # trình OCR thứ ba vừa giải phóng (hàng đợi rút về 0-4 và nằm im = đang
+      # thừa). Đo đối chứng cùng mức lưu lượng thấp (9-10 xe), 2026-08-09:
+      #   12 lượt / 1,15 : 13,2 sự kiện/phút | hàng đợi 0-17
+      #   20 lượt / 1,08 : 18,2 sự kiện/phút | hàng đợi 0-6
+      # +38% thô, +21% sau khi chuẩn hoá theo số xe.
+      #
+      # HAI CẢNH BÁO khi sờ vào chỗ này:
+      # 1. Đo trên được thực hiện lúc đường VẮNG (9-10 xe). Giờ cao điểm sáng
+      #    có 25-36 xe, nhu cầu gấp ~3 lần; cần đo lại vào giờ đó. Nếu hàng đợi
+      #    phình thì hạ 20 -> 14 trước, đừng đụng vào ngưỡng phóng to.
+      # 2. Chiều NGƯỢC LẠI đã từng gây thảm hoạ: siết 12 -> 5 làm sản lượng tụt
+      #    15,1 -> 2,0 sự kiện/phút. Đừng bao giờ siết theo cảm tính, và đừng
+      #    lấy độ dài hàng đợi làm thước đo.
+      OCR_MAX_ATTEMPTS_PER_TRACK: "20"
+      OCR_RETRY_AREA_GROWTH: "1.08"
     # Ví dụ ghi đè cấu hình khác (xem app/config.py):
     #   APP_TIMEZONE: Asia/Bangkok
     #   AI_FPS: "2.0"

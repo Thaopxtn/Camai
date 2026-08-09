@@ -33,7 +33,10 @@ const IDLE_CURSOR_MS = 4000;
 // Khung bám xe tới ở 2 Hz nhưng video chạy 25 Hz. Dự đoán vị trí theo vận tốc
 // giữa hai gói để khung không giật; quá mốc này thì dừng, thà đứng yên còn hơn
 // trôi sai chỗ.
-const MAX_PREDICT_SECONDS = 1.2;
+// Trần ngoại suy. Với công thức đã sửa, giá trị thật hiếm khi vượt ~0,4s;
+// trần này chỉ để hộp khỏi trôi xa khi luồng dữ liệu đứt. Khớp với
+// TRACKING_MAX_SOURCE_AGE_SECONDS ở app.js.
+const MAX_PREDICT_SECONDS = 0.75;
 
 const state = {
   cameras: [],
@@ -360,6 +363,7 @@ function openTracking(cameraId) {
     raf: null,
     receivedAt: 0,
     lead: 0,
+    pipeline: 0,
     closed: false,
   };
   sockets.set(cameraId, connection);
@@ -411,6 +415,13 @@ function drawTracking(cameraId, data) {
   const stamp = Number(data.captured_at || data.ts);
   connection.receivedAt = performance.now();
   connection.lead = Math.min(1, Math.max(0, Number(data.video_lead_seconds) || 0));
+  // Hiệu HAI MỐC CÙNG PHÍA MÁY CHỦ — không trộn đồng hồ trình duyệt vào.
+  const processed = Number(data.processed_at);
+  connection.pipeline = (
+    Number.isFinite(stamp) && Number.isFinite(processed)
+      ? Math.min(MAX_PREDICT_SECONDS, Math.max(0, processed - stamp))
+      : 0
+  );
 
   const existing = new Map(
     Array.from(overlay.querySelectorAll(".track-box"))
@@ -482,7 +493,15 @@ function predict(cameraId) {
   const connection = sockets.get(cameraId);
   if (!tile || !connection || tile.hidden) return;
   const elapsed = (performance.now() - connection.receivedAt) / 1000;
-  const seconds = Math.min(MAX_PREDICT_SECONDS, connection.lead + elapsed);
+  // Cùng công thức với trang trực tiếp (xem app.js): đẩy hộp tới trước đúng
+  // bằng độ trễ đường AI cộng thời gian gói đã nằm đây, trừ đi độ trễ của
+  // chính luồng video. Trước đây chỗ này dùng `lead` THAY CHO độ trễ đường AI
+  // — tình cờ gần đúng vì 0,45s xấp xỉ độ trễ thật ~0,35s, nhưng nó sẽ sai
+  // ngay khi độ trễ đổi (thêm camera, GPU bận hơn) và không bù được gì.
+  const seconds = Math.min(
+    MAX_PREDICT_SECONDS,
+    Math.max(0, connection.pipeline + elapsed - connection.lead),
+  );
   tile.querySelectorAll(".track-box").forEach((box) => {
     const velocityX = Number(box.dataset.velocityX || 0);
     const velocityY = Number(box.dataset.velocityY || 0);

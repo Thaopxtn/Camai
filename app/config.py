@@ -108,8 +108,31 @@ class Settings(BaseSettings):
     vehicle_track_max_display_missed: int = Field(default=1, ge=0, le=10)
     # Ngưỡng IoU để coi hai track là trùng nhau trên cùng một xe.
     vehicle_track_duplicate_iou: float = Field(default=0.65, ge=0.1, le=0.99)
+    # Ngưỡng điểm số tối thiểu để VẼ hộp ra màn hình (không ảnh hưởng tới việc
+    # bám xe). Track được mở ở ngưỡng cao (vehicle_track_init_confidence=0.35)
+    # nhưng sau đó chỉ cần detection yếu là nối tiếp được — cố ý, để track
+    # không đứt khi xe bị che. Cái giá phải trả là track lạc bám vào nền và
+    # trôi trên tường/lề đường với điểm rất thấp; người dùng thấy hộp ghi 29%
+    # nằm giữa bức tường. Ngưỡng này chỉ chặn việc HIỆN chúng, track vẫn sống
+    # để nối lại nếu xe xuất hiện trở lại.
+    # So sánh với điểm ĐÃ LÀM MƯỢT chứ không phải điểm tức thời: một khung yếu
+    # đơn lẻ không được phép làm hộp của xe thật nhấp nháy.
+    vehicle_track_min_display_score: float = Field(default=0.30, ge=0.0, le=1.0)
+    # Độ trễ của LUỒNG VIDEO so với thời gian thực (WebRTC/go2rtc tới trình
+    # duyệt). Giao diện đẩy hộp tới trước đúng bằng độ trễ đường AI rồi TRỪ ĐI
+    # con số này, vì phần video đang hiển thị cũng đã cũ sẵn chừng đó.
+    #
+    # ĐỔI NGHĨA 2026-08-09 — trước đây giá trị này bị CỘNG thêm vào độ trễ
+    # đường AI, tức bù hai lần cho cùng một thứ. Đo 1.100 mẫu xe đang chạy:
+    # hộp vượt lên trước xe +88,6px (trung vị), thừa ~0,8 giây; bỏ phần cộng
+    # chồng thì còn +13,8px. Xe ĐỨNG IM vẽ đúng còn xe CHẠY vẽ sai chính là
+    # dấu hiệu của lỗi này (vận tốc 0 thì nhân với bao nhiêu cũng đứng yên).
+    #
+    # Mặc định 0: đo được đường AI khớp tốt khi không trừ gì. Nếu nhìn thực tế
+    # thấy hộp vẫn chạy TRƯỚC xe thì tăng dần (0,1 -> 0,3); nếu hộp TỤT LẠI SAU
+    # xe thì giảm về 0.
     vehicle_tracking_video_lead_seconds: float = Field(
-        default=0.45, ge=0.0, le=1.0
+        default=0.0, ge=0.0, le=1.0
     )
     # Xe phải xuất hiện đủ số khung này mới bị coi là "không đọc được biển".
     unrecognized_min_track_hits: int = Field(default=4, ge=1, le=60)
@@ -140,7 +163,14 @@ class Settings(BaseSettings):
     #   120px -> bỏ ~52%
     # Nâng lên tiết kiệm nhiều hơn nhưng có rủi ro. Đã có tiền lệ: siết số lần
     # đọc mỗi xe từ 12 xuống 5 làm sản lượng tụt 15,1 -> 2,0 sự kiện/phút.
-    # Nâng thì phải ĐO lại sản lượng, đừng nâng theo cảm tính. 0 = tắt.
+    #
+    # ĐÃ THỬ NÂNG LÊN 120 (2026-08-09) — KHÔNG GIỮ, và lý do đáng nhớ:
+    # 23,6 sự kiện/phút với 22-34 xe, so với 26,0 với 24-36 xe ở mức 64 —
+    # tức không lợi mà còn hơi kém. Quan trọng hơn: hàng đợi gần như KHÔNG
+    # giảm (16-49 so với 9-55) dù bỏ ~52% số xe. Nghĩa là tải OCR không nằm ở
+    # số LƯỢNG xe mà ở số LƯỢT đọc lại trên những xe to đã lọt ngưỡng. Muốn
+    # giảm tải OCR phải động vào ocr_max_attempts_per_track / ocr_retry_area_
+    # growth, chứ siết ngưỡng bề ngang là nhắm sai chỗ. 0 = tắt.
     ocr_min_vehicle_width_px: int = Field(default=64, ge=0, le=2000)
     # Bỏ mục chờ đọc biển đã quá cũ. Khi quá tải, hàng đợi phình tới 107 mục
     # (~10 giây trễ) trong khi track hết hạn sau ai_track_timeout_seconds (1,5s)

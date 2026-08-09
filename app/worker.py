@@ -29,6 +29,11 @@ LOGGER = logging.getLogger(__name__)
 # Global tracking data for WebSocket
 LATEST_TRACKING_DATA: dict[str, dict[str, Any]] = {}
 
+# Loại phương tiện KHÔNG có biển số. Vẫn được nhận diện và hiện hộp trên tường
+# video (có ích cho việc theo dõi giao thông), nhưng không đưa sang OCR.
+# Giá trị phải khớp UltralyticsVehicleDetector.VEHICLE_CLASSES trong vehicle.py.
+NO_PLATE_CATEGORIES = frozenset({"Xe đạp"})
+
 # Global lock to serialize cv2.VideoCapture calls and prevent FFmpeg/DNS segfaults
 _CAPTURE_LOCK = threading.Lock()
 
@@ -1013,6 +1018,9 @@ class RecognitionWorker:
             duplicate_iou=getattr(
                 settings, "vehicle_track_duplicate_iou", 0.65
             ),
+            min_display_score=getattr(
+                settings, "vehicle_track_min_display_score", 0.30
+            ),
         )
         self._last_vehicle_error: str | None = None
         self._hwaccel_logged = False
@@ -1343,6 +1351,14 @@ class RecognitionWorker:
             if track_key in da_doc:
                 continue
 
+            # Xe đạp KHÔNG có biển số. Bộ dò xe vẫn nhận diện chúng (hữu ích
+            # cho việc theo dõi giao thông trên tường video) nhưng đưa sang OCR
+            # là ném GPU đi cho một thứ không tồn tại, VÀ làm bẩn danh sách "xe
+            # không đọc được biển" khiến người dùng tưởng AI đang bỏ sót.
+            # Đo 2026-08-09: 11/192 xe trong danh sách trượt là xe đạp (6%).
+            if obj.get("category") in NO_PLATE_CATEGORIES:
+                continue
+
             x1, y1, x2, y2 = (int(v) for v in obj["box"])
             # Chỉ đọc biển xe NẰM TRONG vùng nhận diện. Đây là chỗ giảm tải
             # thật: OCR là nút thắt, mỗi xe bị loại là một loạt lượt OCR bỏ đi.
@@ -1478,6 +1494,10 @@ class RecognitionWorker:
                 if track.plate_seen or preview is None:
                     continue
                 if track.hits < min_hits:
+                    continue
+                # Xe đạp không có biển nên không bao giờ "đọc được"; để chúng
+                # vào danh sách này chỉ khiến người dùng tưởng AI đang bỏ sót.
+                if preview.get("category") in NO_PLATE_CATEGORIES:
                     continue
                 # Dùng điểm lúc xe ở gần nhất (ảnh đẹp nhất), không dùng
                 # điểm lúc hết hạn vì nó đã bị chiết khấu qua các khung mất dấu.
