@@ -542,8 +542,19 @@ function renderVehicleTracking(cameraId, data) {
     const cameraFps = Number(data.fps?.cam || 0);
     metrics.innerHTML = "";
     const fpsLabel = document.createElement("span");
-    fpsLabel.textContent = `AI ${aiFps.toFixed(1)} FPS`;
-    fpsLabel.classList.toggle("fps-warning", aiFps > 0 && aiFps < 1);
+    // Đơn vị là LƯỢT ĐỌC, không phải xe: bộ đếm tăng mỗi khi một ảnh cắt xe
+    // được đọc biển xong, mà một xe bị đọc lại tới 20 lần khi nó tiến lại gần
+    // (xem OCR_MAX_ATTEMPTS_PER_TRACK). 60 lượt/phút có thể chỉ là 3-4 xe.
+    // Bỏ "FPS" vì khâu này chạy rất thưa: giá trị điển hình dưới 1 trông như
+    // hệ thống sắp chết, trong khi đó là trạng thái bình thường.
+    fpsLabel.textContent = `AI ${Math.round(aiFps * 60)} lượt/phút`;
+    // Chỉ cảnh báo khi CÓ xe trên màn hình mà vẫn không đọc được xe nào —
+    // đó mới là bất thường. Ngưỡng cũ (aiFps < 1) luôn bật với mọi camera
+    // vắng xe, vì dưới 1 xe/giây là trạng thái BÌNH THƯỜNG chứ không phải lỗi.
+    fpsLabel.classList.toggle(
+      "fps-warning",
+      objects.length > 0 && aiFps === 0,
+    );
     const cameraLabel = document.createElement("span");
     cameraLabel.textContent = `CAM ${cameraFps.toFixed(1)} FPS`;
     const syncLabel = document.createElement("span");

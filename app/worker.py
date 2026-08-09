@@ -1062,7 +1062,12 @@ class RecognitionWorker:
         if settings.ai_resume_queue:
             self._resume_persisted_queue()
         
-        self.ai_fps_counter = FPSCounter(2.0)
+        # Cửa sổ 30 giây, KHÔNG phải 2 giây như nhịp khung hình. Bộ đếm chỉ
+        # phân giải được tới 1/cửa_sổ, mà khâu đọc biển chạy rất thưa: với cửa
+        # sổ 2 giây thì giá trị nhỏ nhất khác 0 đã là 0,5 và mọi thứ dưới mức
+        # đó hiện thành 0,0. Camera vắng xe trông y hệt camera hỏng.
+        # 30 giây cho phân giải 2 xe/phút, đủ mịn để đọc thành "xe/phút".
+        self.ai_fps_counter = FPSCounter(30.0)
         self.stream_fps_counter = FPSCounter(2.0)
         self.drops_counter = FPSCounter(2.0)
         # Khung bị bỏ vì hàng đợi GPU quá dài (chỉ báo quá tải).
@@ -1128,7 +1133,7 @@ class RecognitionWorker:
             status = dict(self._status)
             status["queue_size"] = self._queue.qsize()
         status["fps"] = {
-            "ai": round(self.ai_fps_counter.get_fps(), 1),
+            "ai": round(self.ai_fps_counter.get_fps(), 3),
             "cam": round(self.stream_fps_counter.get_fps(), 1),
             "drops": round(self.drops_counter.get_fps(), 1),
             "vehicle_skips": round(self.vehicle_skips_counter.get_fps(), 1),
@@ -1220,7 +1225,7 @@ class RecognitionWorker:
             "width": frame_width,
             "height": frame_height,
             "fps": {
-                "ai": round(self.ai_fps_counter.get_fps(), 1),
+                "ai": round(self.ai_fps_counter.get_fps(), 3),
                 "cam": round(self.stream_fps_counter.get_fps(), 1),
                 "drops": round(self.drops_counter.get_fps(), 1),
             },
