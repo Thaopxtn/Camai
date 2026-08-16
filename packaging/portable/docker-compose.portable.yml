@@ -1,0 +1,39 @@
+name: camai-portable
+
+services:
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1984:1984"
+      - "127.0.0.1:8555:8555/tcp"
+      - "127.0.0.1:8555:8555/udp"
+
+  backend:
+    image: camai-backend-backend:latest
+    restart: unless-stopped
+    depends_on:
+      - go2rtc
+    ports:
+      - "127.0.0.1:8124:8000"
+    volumes:
+      - ./data:/data
+      - model-cache:/root/.cache
+    shm_size: "1gb"
+    environment:
+      GO2RTC_URL: "http://go2rtc:1984"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,video"
+      AI_CAPTURE_WIDTH: "1920"
+      PLATE_INFERENCE_PROCESSES: "3"
+      OCR_MAX_ATTEMPTS_PER_TRACK: "20"
+      OCR_RETRY_AREA_GROWTH: "1.08"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, video]
+
+volumes:
+  model-cache:
