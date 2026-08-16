@@ -14,6 +14,13 @@
  */
 
 const GO2RTC_ORIGIN = `${location.protocol}//${location.hostname}:1984`;
+const STREAM_WATCHDOG_INTERVAL_MS = 5000;
+const STREAM_STALL_GRACE_MS = 12000;
+const STREAM_FRAME_STALL_MS = 10000;
+const STREAM_AUTO_REFRESH_MS = 120000;
+const STREAM_AUTO_REFRESH_JITTER_MS = 60000;
+const STREAM_RELOAD_COOLDOWN_MS = 45000;
+const STREAM_AI_ALIVE_MS = 6000;
 
 const LAYOUTS = [
   { key: "grid-4", kind: "grid", cols: 2, rows: 2, span: 1, slots: 4, label: "2×2" },
@@ -62,6 +69,7 @@ const sockets = new Map();    // cameraId -> {ws, motion, raf, ...}
 const placeholders = [];
 let rotateTimer = null;
 let idleTimer = null;
+let streamWatchdogTimer = null;
 
 const els = {
   stage: document.getElementById("stage"),
@@ -96,6 +104,19 @@ const layoutOf = () =>
   LAYOUTS.find((item) => item.key === state.layoutKey) || LAYOUTS[1];
 
 const number = (value) => Number(value || 0).toLocaleString("vi-VN");
+
+function streamPlayerUrl(cameraId) {
+  return `${GO2RTC_ORIGIN}/stream.html?src=${encodeURIComponent(cameraId)}&mode=webrtc,mse`;
+}
+
+function withReloadToken(url) {
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}reload=${Date.now()}`;
+}
+
+function nextAutoRefreshAt(now) {
+  return now + STREAM_AUTO_REFRESH_MS + Math.random() * STREAM_AUTO_REFRESH_JITTER_MS;
+}
 
 function loadSettings() {
   try {
@@ -239,8 +260,8 @@ function buildTile(camera) {
   frame.className = "tile-frame";
   frame.title = `Luồng trực tiếp ${camera.name}`;
   frame.allow = "autoplay; fullscreen";
-  frame.dataset.src =
-    `${GO2RTC_ORIGIN}/stream.html?src=${encodeURIComponent(camera.id)}&mode=webrtc,mse`;
+  frame.dataset.cameraId = camera.id;
+  frame.dataset.src = streamPlayerUrl(camera.id);
   tile.appendChild(frame);
 
   // Vùng nhận diện vẽ bằng SVG kéo giãn theo ô: nó chỉ để người trực THẤY
@@ -327,13 +348,143 @@ function syncPlaceholders(emptySlots, startOrder) {
 
 /* ---------- luồng video ---------- */
 
+function setTileRefreshing(tile, refreshing) {
+  if (!tile) return;
+  const frame = tile.querySelector(".tile-frame");
+  const previousTimer = Number(frame?.dataset.refreshTimer || 0);
+  if (previousTimer) window.clearTimeout(previousTimer);
+
+  tile.classList.toggle("is-refreshing-stream", refreshing);
+  if (!frame) return;
+  if (!refreshing) {
+    delete frame.dataset.refreshTimer;
+    return;
+  }
+
+  frame.dataset.refreshTimer = String(window.setTimeout(() => {
+    tile.classList.remove("is-refreshing-stream");
+    delete frame.dataset.refreshTimer;
+  }, 1800));
+}
+
+function mountTileFrame(frame) {
+  const now = performance.now();
+  frame.dataset.mounted = "1";
+  frame.dataset.mountedAt = String(now);
+  frame.dataset.lastReloadAt = String(now);
+  frame.dataset.lastVideoProgressAt = String(now);
+  frame.dataset.nextGuardAt = String(nextAutoRefreshAt(now));
+  delete frame.dataset.lastVideoTime;
+  frame.src = withReloadToken(frame.dataset.src);
+}
+
+function unmountTileFrame(tile, frame) {
+  delete frame.dataset.mounted;
+  delete frame.dataset.mountedAt;
+  delete frame.dataset.lastReloadAt;
+  delete frame.dataset.lastVideoProgressAt;
+  delete frame.dataset.nextGuardAt;
+  delete frame.dataset.lastVideoTime;
+  delete frame.dataset.reloadReason;
+  frame.src = "about:blank";
+  setTileRefreshing(tile, false);
+}
+
+function reloadTileFrame(frame, reason = "watchdog") {
+  if (frame.dataset.mounted !== "1") return false;
+
+  const now = performance.now();
+  const lastReloadAt = Number(frame.dataset.lastReloadAt || 0);
+  if (reason !== "manual" && now - lastReloadAt < STREAM_RELOAD_COOLDOWN_MS) {
+    return false;
+  }
+
+  frame.dataset.lastReloadAt = String(now);
+  frame.dataset.mountedAt = String(now);
+  frame.dataset.lastVideoProgressAt = String(now);
+  frame.dataset.nextGuardAt = String(nextAutoRefreshAt(now));
+  frame.dataset.reloadReason = reason;
+  delete frame.dataset.lastVideoTime;
+  setTileRefreshing(frame.closest(".tile"), true);
+  frame.src = "about:blank";
+  window.setTimeout(() => {
+    if (frame.dataset.mounted !== "1") return;
+    frame.src = withReloadToken(frame.dataset.src);
+  }, 120);
+  return true;
+}
+
+function inspectTileFrame(frame, now) {
+  try {
+    const doc = frame.contentDocument || frame.contentWindow?.document;
+    const video = doc?.querySelector("video");
+    if (!video) return "missing";
+    const currentTime = Number(video.currentTime);
+    if (!Number.isFinite(currentTime)) return "missing";
+
+    const lastTime = Number(frame.dataset.lastVideoTime);
+    if (!Number.isFinite(lastTime) || currentTime > lastTime + 0.03) {
+      frame.dataset.lastVideoTime = String(currentTime);
+      frame.dataset.lastVideoProgressAt = String(now);
+      return "progress";
+    }
+    return "stalled";
+  } catch (error) {
+    return "opaque";
+  }
+}
+
+function tileFrameHasActiveAi(cameraId, now) {
+  const connection = sockets.get(cameraId);
+  if (!connection || connection.closed) return false;
+  if (now - connection.receivedAt > STREAM_AI_ALIVE_MS) return false;
+  return Number(connection.cameraFps || 0) > 0;
+}
+
+function shouldRefreshTileFrame(frame, now) {
+  const cameraId = frame.dataset.cameraId;
+  if (!cameraId || !tileFrameHasActiveAi(cameraId, now)) return false;
+
+  const mountedAt = Number(frame.dataset.mountedAt || now);
+  if (now - mountedAt < STREAM_STALL_GRACE_MS) return false;
+
+  const status = inspectTileFrame(frame, now);
+  if (status === "progress") return false;
+  if (status === "stalled" || status === "missing") {
+    const lastProgressAt = Number(frame.dataset.lastVideoProgressAt || mountedAt);
+    return now - lastProgressAt > STREAM_FRAME_STALL_MS;
+  }
+
+  const nextGuardAt = Number(frame.dataset.nextGuardAt || mountedAt + STREAM_AUTO_REFRESH_MS);
+  return now > nextGuardAt;
+}
+
+function checkTileStreamHealth() {
+  if (document.hidden) return;
+  const now = performance.now();
+  for (const tile of tiles.values()) {
+    if (tile.hidden) continue;
+    const frame = tile.querySelector(".tile-frame[data-mounted='1']");
+    if (frame && shouldRefreshTileFrame(frame, now)) {
+      if (reloadTileFrame(frame, "watchdog")) return;
+    }
+  }
+}
+
+function startStreamWatchdog() {
+  if (streamWatchdogTimer !== null) return;
+  streamWatchdogTimer = window.setInterval(
+    checkTileStreamHealth,
+    STREAM_WATCHDOG_INTERVAL_MS,
+  );
+}
+
 function mount(cameraId) {
   const tile = tiles.get(cameraId);
   if (!tile) return;
   const frame = tile.querySelector(".tile-frame");
   if (frame.dataset.mounted === "1") return;
-  frame.dataset.mounted = "1";
-  frame.src = frame.dataset.src;
+  mountTileFrame(frame);
   openTracking(cameraId);
 }
 
@@ -342,8 +493,7 @@ function unmount(cameraId) {
   if (!tile) return;
   const frame = tile.querySelector(".tile-frame");
   if (frame.dataset.mounted === "1") {
-    delete frame.dataset.mounted;
-    frame.src = "about:blank";
+    unmountTileFrame(tile, frame);
   }
   closeTracking(cameraId);
   tile.querySelectorAll(".track-box").forEach((box) => box.remove());
@@ -364,6 +514,7 @@ function openTracking(cameraId) {
     receivedAt: 0,
     lead: 0,
     pipeline: 0,
+    cameraFps: 0,
     closed: false,
   };
   sockets.set(cameraId, connection);
@@ -415,6 +566,7 @@ function drawTracking(cameraId, data) {
   const stamp = Number(data.captured_at || data.ts);
   connection.receivedAt = performance.now();
   connection.lead = Math.min(1, Math.max(0, Number(data.video_lead_seconds) || 0));
+  connection.cameraFps = Number(data.fps?.cam || 0);
   // Hiệu HAI MỐC CÙNG PHÍA MÁY CHỦ — không trộn đồng hồ trình duyệt vào.
   const processed = Number(data.processed_at);
   connection.pipeline = (
@@ -474,8 +626,10 @@ function drawTracking(cameraId, data) {
 
     const score = Number(object.score);
     const suffix = Number.isFinite(score) ? ` ${Math.round(score * 100)}%` : "";
-    box.querySelector(".track-label").textContent =
-      `${object.label || `Xe ${trackId}`}${suffix}`;
+    const category = String(object.category || "Phương tiện");
+    box.querySelector(".track-label").textContent = box.classList.contains("is-compact")
+      ? `${category} · ${trackId}`
+      : `${object.label || `${category} ${trackId}`}${suffix}`;
   });
 
   existing.forEach((box, trackId) => {
@@ -911,6 +1065,7 @@ window.setInterval(tickClock, 1000);
 
 loadCameras()
   .then(() => {
+    startStreamWatchdog();
     schedulePoll(pollHealth, 3000);
     schedulePoll(pollStats, 10000);
     schedulePoll(pollEvents, 5000);

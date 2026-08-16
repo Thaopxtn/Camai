@@ -456,6 +456,7 @@ function renderVehicleTracking(cameraId, data) {
     connection.packetReceivedAt = performance.now();
     connection.pipelineSeconds = pipelineSeconds;
     connection.videoLeadSeconds = videoLeadSeconds;
+    connection.cameraFps = Number(data.fps?.cam || 0);
   }
   const existing = new Map(
     Array.from(container.querySelectorAll(".tracking-box")).map((element) => [
@@ -534,11 +535,10 @@ function renderVehicleTracking(cameraId, data) {
     const scoreText = Number.isFinite(score)
       ? ` • ${Math.round(score * 100)}%`
       : "";
-    boxElement.querySelector(".tracking-label").textContent =
-      `${object.label || `Xe ${trackId}`}${scoreText}`;
-    if (compactLabel) {
-      boxElement.querySelector(".tracking-label").textContent = trackId;
-    }
+    const category = String(object.category || "Phương tiện");
+    boxElement.querySelector(".tracking-label").textContent = compactLabel
+      ? `${category} · ${trackId}`
+      : `${object.label || `${category} ${trackId}`}${scoreText}`;
   });
 
   existing.forEach((element, trackId) => {
@@ -612,6 +612,7 @@ function connectCameraTracking(cameraId) {
     packetReceivedAt: performance.now(),
     videoLeadSeconds: 0,
     pipelineSeconds: 0,
+    cameraFps: 0,
     retryTimer: null,
     staleTimer: null,
     socket: null,
@@ -650,9 +651,158 @@ function startTrackingSockets() {
 // mất 15-60s và trình duyệt bỏ cuộc trước khi luồng kịp mở. Cổng 1984 do
 // docker-compose.yml mở, chỉ bind 127.0.0.1.
 const GO2RTC_ORIGIN = `${location.protocol}//${location.hostname}:1984`;
+const STREAM_WATCHDOG_INTERVAL_MS = 5000;
+const STREAM_STALL_GRACE_MS = 12000;
+const STREAM_FRAME_STALL_MS = 10000;
+const STREAM_AUTO_REFRESH_MS = 120000;
+const STREAM_AUTO_REFRESH_JITTER_MS = 60000;
+const STREAM_RELOAD_COOLDOWN_MS = 45000;
+const STREAM_AI_ALIVE_MS = 6000;
+let streamWatchdogTimer = null;
 
 function streamPlayerUrl(cameraId) {
-  return `${GO2RTC_ORIGIN}/stream.html?src=${cameraId}&mode=webrtc,mse`;
+  return `${GO2RTC_ORIGIN}/stream.html?src=${encodeURIComponent(cameraId)}&mode=webrtc,mse`;
+}
+
+function withReloadToken(url) {
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}reload=${Date.now()}`;
+}
+
+function nextAutoRefreshAt(now) {
+  return now + STREAM_AUTO_REFRESH_MS + Math.random() * STREAM_AUTO_REFRESH_JITTER_MS;
+}
+
+function setStreamRefreshing(frame, refreshing) {
+  const stage = frame.closest(".video-stage");
+  if (!stage) return;
+
+  const previousTimer = Number(frame.dataset.refreshTimer || 0);
+  if (previousTimer) window.clearTimeout(previousTimer);
+
+  stage.classList.toggle("is-refreshing-stream", refreshing);
+  if (!refreshing) {
+    delete frame.dataset.refreshTimer;
+    return;
+  }
+
+  frame.dataset.refreshTimer = String(window.setTimeout(() => {
+    stage.classList.remove("is-refreshing-stream");
+    delete frame.dataset.refreshTimer;
+  }, 1800));
+}
+
+function mountLiveFrame(frame) {
+  const now = performance.now();
+  frame.dataset.mounted = "1";
+  frame.dataset.mountedAt = String(now);
+  frame.dataset.lastReloadAt = String(now);
+  frame.dataset.lastVideoProgressAt = String(now);
+  frame.dataset.nextGuardAt = String(nextAutoRefreshAt(now));
+  delete frame.dataset.lastVideoTime;
+  frame.src = withReloadToken(frame.dataset.src);
+}
+
+function unmountLiveFrame(frame) {
+  delete frame.dataset.mounted;
+  delete frame.dataset.mountedAt;
+  delete frame.dataset.lastReloadAt;
+  delete frame.dataset.lastVideoProgressAt;
+  delete frame.dataset.nextGuardAt;
+  delete frame.dataset.lastVideoTime;
+  delete frame.dataset.reloadReason;
+  frame.src = "about:blank";
+  setStreamRefreshing(frame, false);
+}
+
+function reloadLiveFrame(frame, reason = "watchdog") {
+  if (frame.dataset.mounted !== "1") return false;
+
+  const now = performance.now();
+  const lastReloadAt = Number(frame.dataset.lastReloadAt || 0);
+  if (reason !== "manual" && now - lastReloadAt < STREAM_RELOAD_COOLDOWN_MS) {
+    return false;
+  }
+
+  frame.dataset.lastReloadAt = String(now);
+  frame.dataset.mountedAt = String(now);
+  frame.dataset.lastVideoProgressAt = String(now);
+  frame.dataset.nextGuardAt = String(nextAutoRefreshAt(now));
+  frame.dataset.reloadReason = reason;
+  delete frame.dataset.lastVideoTime;
+  setStreamRefreshing(frame, true);
+  frame.src = "about:blank";
+  window.setTimeout(() => {
+    if (frame.dataset.mounted !== "1") return;
+    frame.src = withReloadToken(frame.dataset.src);
+  }, 120);
+  return true;
+}
+
+function inspectLiveFrame(frame, now) {
+  try {
+    const doc = frame.contentDocument || frame.contentWindow?.document;
+    const video = doc?.querySelector("video");
+    if (!video) return "missing";
+    const currentTime = Number(video.currentTime);
+    if (!Number.isFinite(currentTime)) return "missing";
+
+    const lastTime = Number(frame.dataset.lastVideoTime);
+    if (!Number.isFinite(lastTime) || currentTime > lastTime + 0.03) {
+      frame.dataset.lastVideoTime = String(currentTime);
+      frame.dataset.lastVideoProgressAt = String(now);
+      return "progress";
+    }
+    return "stalled";
+  } catch (error) {
+    return "opaque";
+  }
+}
+
+function liveFrameHasActiveAi(cameraId, now) {
+  const connection = state.trackingSockets.get(cameraId);
+  if (!connection || connection.closed) return false;
+  if (now - connection.packetReceivedAt > STREAM_AI_ALIVE_MS) return false;
+  return Number(connection.cameraFps || 0) > 0;
+}
+
+function shouldRefreshLiveFrame(frame, now) {
+  const cameraId = frame.dataset.cameraId;
+  if (!cameraId || !liveFrameHasActiveAi(cameraId, now)) return false;
+
+  const mountedAt = Number(frame.dataset.mountedAt || now);
+  if (now - mountedAt < STREAM_STALL_GRACE_MS) return false;
+
+  const status = inspectLiveFrame(frame, now);
+  if (status === "progress") return false;
+  if (status === "stalled" || status === "missing") {
+    const lastProgressAt = Number(frame.dataset.lastVideoProgressAt || mountedAt);
+    return now - lastProgressAt > STREAM_FRAME_STALL_MS;
+  }
+
+  const nextGuardAt = Number(frame.dataset.nextGuardAt || mountedAt + STREAM_AUTO_REFRESH_MS);
+  return now > nextGuardAt;
+}
+
+function checkLiveStreamHealth() {
+  if (document.hidden) return;
+  const now = performance.now();
+  const frames = elements.camerasContainer.querySelectorAll(
+    "iframe[data-src][data-mounted='1']",
+  );
+  for (const frame of frames) {
+    if (shouldRefreshLiveFrame(frame, now) && reloadLiveFrame(frame, "watchdog")) {
+      return;
+    }
+  }
+}
+
+function startLiveStreamWatchdog() {
+  if (streamWatchdogTimer !== null) return;
+  streamWatchdogTimer = window.setInterval(
+    checkLiveStreamHealth,
+    STREAM_WATCHDOG_INTERVAL_MS,
+  );
 }
 
 // Mỗi luồng là một bộ giải mã video riêng. Mở cả 21 camera cùng lúc làm trình
@@ -669,11 +819,9 @@ function syncLiveStreams() {
   for (const frame of frames) {
     const mounted = frame.dataset.mounted === "1";
     if (keep.has(frame) && !mounted) {
-      frame.dataset.mounted = "1";
-      frame.src = frame.dataset.src;
+      mountLiveFrame(frame);
     } else if (!keep.has(frame) && mounted) {
-      delete frame.dataset.mounted;
-      frame.src = "about:blank";
+      unmountLiveFrame(frame);
     }
   }
 }
@@ -720,7 +868,7 @@ async function loadCameras() {
       <div class="video-overlay"><span>Upload</span><span>One-shot</span></div>`;
     } else {
       // Không đặt src ngay: gắn luồng khi ô lọt vào màn hình (xem observeLiveStreams).
-      videoStage = `<iframe id="frame-${cam.id}" data-src="${streamPlayerUrl(cam.id)}" title="Luồng camera WebRTC" allow="autoplay; fullscreen"></iframe>
+      videoStage = `<iframe id="frame-${cam.id}" data-camera-id="${escapeHtml(cam.id)}" data-src="${streamPlayerUrl(cam.id)}" title="Luồng camera WebRTC" allow="autoplay; fullscreen"></iframe>
           <div class="video-overlay"><span>WebRTC</span><span>Độ trễ thấp</span></div>`;
     }
 
@@ -755,6 +903,7 @@ async function loadCameras() {
       </article>`;
   }).join("");
   observeLiveStreams();
+  startLiveStreamWatchdog();
   startTrackingSockets();
   const empty = document.querySelector("#cameras-empty");
   if (empty) empty.hidden = shown.length > 0;
@@ -1021,12 +1170,7 @@ elements.camerasContainer.addEventListener("click", async (e) => {
   const reloadBtn = e.target.closest(".reload-stream-btn");
   if (reloadBtn) {
     const frame = document.querySelector(`#frame-${reloadBtn.dataset.id}`);
-    if (frame) {
-      frame.src = "about:blank";
-      // Giữ cờ mounted để syncLiveStreams không coi đây là ô đã gỡ rồi gắn đè.
-      frame.dataset.mounted = "1";
-      setTimeout(() => { frame.src = `${reloadBtn.dataset.url}&reload=${Date.now()}`; }, 120);
-    }
+    if (frame) reloadLiveFrame(frame, "manual");
   }
 });
 elements.uploadButton.addEventListener("click", () => elements.uploadInput.click());

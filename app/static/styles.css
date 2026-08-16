@@ -112,6 +112,7 @@ h1, h2, h3, p { margin-top: 0; }
 
 .video-stage { position: relative; width: 100%; aspect-ratio: 16/9; min-height: 0; background: #02060c radial-gradient(circle at center, #10243b 0%, #02060c 64%); }
 .video-stage iframe { width: 100%; height: 100%; display: block; border: 0; background: #02060c; }
+.video-stage.is-refreshing-stream::after { content: "Đang làm mới hình"; position: absolute; top: 10px; right: 10px; z-index: 12; padding: 5px 8px; border-radius: 6px; color: #dbeafe; background: rgba(2,6,12,.78); border: 1px solid rgba(96,165,250,.35); backdrop-filter: blur(5px); font-size: 10px; font-weight: 800; pointer-events: none; }
 .video-overlay { position: absolute; right: 12px; bottom: 10px; display: flex; gap: 6px; pointer-events: none; }
 .video-overlay span { padding: 4px 7px; border-radius: 5px; color: #dbeafe; background: rgba(2,6,12,.68); backdrop-filter: blur(5px); font-size: 9px; font-weight: 700; }
 
@@ -223,7 +224,7 @@ h1, h2, h3, p { margin-top: 0; }
 .tracking-box { position: absolute; border: 2px solid #ff3b30; box-sizing: border-box; background: rgba(255,59,48,.04); border-radius: 2px; filter: drop-shadow(0 0 2px rgba(0,0,0,.8)); transition: width .1s linear, height .1s linear; will-change: left, top, transform; }
 .tracking-box.is-predicted { border-style: dashed; opacity: .68; }
 .tracking-label { position: absolute; top: -22px; left: -2px; max-width: 190px; overflow: hidden; text-overflow: ellipsis; background: rgba(3,7,18,.9); color: #fff; border-left: 3px solid #ff3b30; font-size: 11px; font-weight: 800; line-height: 18px; padding: 1px 6px; white-space: nowrap; }
-.tracking-box.is-compact .tracking-label { max-width: 58px; font-size: 9px; line-height: 15px; padding: 0 4px; }
+.tracking-box.is-compact .tracking-label { max-width: 118px; font-size: 9px; line-height: 15px; padding: 0 4px; }
 .tracking-box.is-label-below .tracking-label { top: 3px; }
 .tracking-box.is-predicted .tracking-label { display: none; }
 .tracking-summary { position: absolute; top: 10px; left: 10px; padding: 5px 8px; border: 1px solid rgba(255,59,48,.65); border-radius: 6px; color: #fff; background: rgba(3,7,18,.78); font-size: 10px; font-weight: 800; letter-spacing: .2px; backdrop-filter: blur(4px); }

@@ -33,6 +33,7 @@ LATEST_TRACKING_DATA: dict[str, dict[str, Any]] = {}
 # video (có ích cho việc theo dõi giao thông), nhưng không đưa sang OCR.
 # Giá trị phải khớp UltralyticsVehicleDetector.VEHICLE_CLASSES trong vehicle.py.
 NO_PLATE_CATEGORIES = frozenset({"Xe đạp"})
+UNKNOWN_VEHICLE_TYPE = "Không phân loại"
 
 # Global lock to serialize cv2.VideoCapture calls and prevent FFmpeg/DNS segfaults
 _CAPTURE_LOCK = threading.Lock()
@@ -65,7 +66,7 @@ class ActiveTrack:
         "camera_location", "camera_id", "captured_at",
         "allow_duplicates", "hit_count", "first_seen",
         "first_captured_at", "last_captured_at", "best_plate_area",
-        "best_sharpness", "best_thumbnail",
+        "best_sharpness", "best_thumbnail", "vehicle_type",
     )
 
     def __init__(
@@ -77,6 +78,7 @@ class ActiveTrack:
         camera_id: str,
         captured_at: str,
         allow_duplicates: bool,
+        vehicle_type: str = UNKNOWN_VEHICLE_TYPE,
     ) -> None:
         quality, plate_area, sharpness = self._quality_metrics(
             prediction, frame_bgr
@@ -97,6 +99,7 @@ class ActiveTrack:
         self.first_captured_at: str = captured_at
         self.last_captured_at: str = captured_at
         self.allow_duplicates: bool = allow_duplicates
+        self.vehicle_type: str = vehicle_type or UNKNOWN_VEHICLE_TYPE
         self.hit_count: int = 1
         self.best_plate_area: int = plate_area
         self.best_sharpness: float = sharpness
@@ -151,7 +154,11 @@ class ActiveTrack:
         return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
 
     def update(
-        self, prediction: PlatePrediction, frame_bgr: np.ndarray, captured_at: str
+        self,
+        prediction: PlatePrediction,
+        frame_bgr: np.ndarray,
+        captured_at: str,
+        vehicle_type: str = UNKNOWN_VEHICLE_TYPE,
     ) -> bool:
         """Update lifecycle state and retain only the best observation."""
         self.last_seen = time.monotonic()
@@ -172,7 +179,15 @@ class ActiveTrack:
             self.best_thumbnail = self._build_thumbnail(
                 prediction, frame_bgr
             )
+            if vehicle_type and vehicle_type != UNKNOWN_VEHICLE_TYPE:
+                self.vehicle_type = vehicle_type
             return True
+        if (
+            self.vehicle_type == UNKNOWN_VEHICLE_TYPE
+            and vehicle_type
+            and vehicle_type != UNKNOWN_VEHICLE_TYPE
+        ):
+            self.vehicle_type = vehicle_type
         return False
 
     @staticmethod
@@ -230,6 +245,7 @@ class ActiveTrack:
             "status": f"Đang theo dõi • {self.hit_count} khung",
             "events_count": 0,
             "plate": self.best_prediction.display_plate,
+            "vehicle_type": self.vehicle_type,
             "quality_score": round(self.best_score * 100.0, 1),
             "plate_area_px": self.best_plate_area,
             "sharpness": round(self.best_sharpness, 1),
@@ -282,6 +298,7 @@ class EventProcessor:
         # khoanh để BỎ QUA. Truyền vào thay vì tự đọc, để EventProcessor khỏi
         # phải biết gì về camera.
         ignore_test: Any = None,
+        vehicle_type: str = UNKNOWN_VEHICLE_TYPE,
     ) -> tuple[list[dict[str, Any]], list[PlatePrediction]]:
         captured_at = captured_at or utc_now()
         raw_predictions = self.engine.predict(frame_bgr)
@@ -357,7 +374,12 @@ class EventProcessor:
                     excluded_track_ids=matched_track_ids,
                 )
                 if best_match is not None:
-                    best_match.update(prediction, target_frame, captured_at)
+                    best_match.update(
+                        prediction,
+                        target_frame,
+                        captured_at,
+                        vehicle_type,
+                    )
                     matched_track_ids.add(best_match.track_id)
                 else:
                     # New vehicle entering the frame
@@ -369,6 +391,7 @@ class EventProcessor:
                         camera_id,
                         captured_at,
                         allow_duplicates,
+                        vehicle_type,
                     )
                     tracks.append(new_track)
                     matched_track_ids.add(new_track.track_id)
@@ -509,6 +532,7 @@ class EventProcessor:
             camera_name,
             camera_location,
             captured_at=track.captured_at,
+            vehicle_type=track.vehicle_type,
         )
         event.update(
             quality_score=round(track.best_score * 100.0, 1),
@@ -561,6 +585,7 @@ class EventProcessor:
         camera_location: str,
         *,
         captured_at: str,
+        vehicle_type: str = UNKNOWN_VEHICLE_TYPE,
     ) -> dict[str, Any]:
         height, width = frame_bgr.shape[:2]
         x1, y1, x2, y2 = prediction.box
@@ -571,8 +596,6 @@ class EventProcessor:
 
         plate_ratio = (x2 - x1) / max(1, y2 - y1)
         is_tall_plate = plate_ratio < 1.65
-        vehicle_type = "Không phân loại"
-
         # Plate crop (tight)
         padding_x = max(8, int((x2 - x1) * 0.12))
         padding_y = max(8, int((y2 - y1) * 0.18))
@@ -1043,6 +1066,9 @@ class RecognitionWorker:
             min_display_score=getattr(
                 settings, "vehicle_track_min_display_score", 0.30
             ),
+            immediate_display_confidence=getattr(
+                settings, "vehicle_track_immediate_confidence", 0.65
+            ),
         )
         self._last_vehicle_error: str | None = None
         self._hwaccel_logged = False
@@ -1376,12 +1402,12 @@ class RecognitionWorker:
                     inside = not inside
         return inside
 
-    def _vehicle_crop_boxes(
+    def _vehicle_crop_candidates(
         self,
         objects: list[dict[str, Any]],
         frame_width: int,
         frame_height: int,
-    ) -> list[tuple[int, int, int, int]]:
+    ) -> list[tuple[tuple[int, int, int, int], str]]:
         """Khung cắt quanh từng xe, toạ độ theo khung hình đầy đủ.
 
         Vì sao cắt theo xe thay vì đưa cả khung vào: bộ dò biển là mô hình
@@ -1418,7 +1444,7 @@ class RecognitionWorker:
         growth = getattr(self.settings, "ocr_retry_area_growth", 1.2)
         min_width = getattr(self.settings, "ocr_min_vehicle_width_px", 0)
 
-        boxes: list[tuple[int, int, int, int]] = []
+        candidates: list[tuple[tuple[int, int, int, int], str]] = []
         for obj in objects:
             # Khung dự đoán là vị trí NỘI SUY lúc mất dấu, ảnh ở đó không đáng tin.
             if obj.get("predicted"):
@@ -1466,15 +1492,29 @@ class RecognitionWorker:
             # chút bối cảnh. Nới nhiều quá là quay lại đúng bệnh cũ.
             pad_x = max(16, round(width * 0.15))
             pad_y = max(16, round(height * 0.15))
-            boxes.append(
-                (
+            candidates.append(
+                ((
                     max(0, x1 - pad_x),
                     max(0, y1 - pad_y),
                     min(frame_width, x2 + pad_x),
                     min(frame_height, y2 + pad_y),
-                )
+                ), str(obj.get("category") or UNKNOWN_VEHICLE_TYPE))
             )
-        return boxes
+        return candidates
+
+    def _vehicle_crop_boxes(
+        self,
+        objects: list[dict[str, Any]],
+        frame_width: int,
+        frame_height: int,
+    ) -> list[tuple[int, int, int, int]]:
+        """Compatibility view of vehicle crops without classification."""
+        return [
+            box
+            for box, _vehicle_type in self._vehicle_crop_candidates(
+                objects, frame_width, frame_height
+            )
+        ]
 
     @staticmethod
     def _encode_vehicle_preview(
@@ -2101,6 +2141,9 @@ class RecognitionWorker:
                     roi_x_offset=item.get("roi_x_offset", 0),
                     roi_y_offset=item.get("roi_y_offset", 0),
                     ignore_test=self._in_ignore_zone,
+                    vehicle_type=item.get(
+                        "vehicle_type", UNKNOWN_VEHICLE_TYPE
+                    ),
                 )
                 t1 = time.perf_counter()
 
@@ -2241,11 +2284,23 @@ class RecognitionWorker:
 
         def verified(capture: Any, label: str) -> Any | None:
             """ffmpeg khởi động được cả khi NVDEC hỏng — chỉ chết lúc đọc
-            khung đầu. Phải đọc thật một khung mới biết dùng được hay không."""
+            khung đầu. Phải đọc thật một khung mới biết dùng được hay không.
+
+            Gắn capture vào worker NGAY TRƯỚC lần read đầu: đây chính là chỗ
+            decoder có thể treo khi khởi động. Nếu chỉ gắn sau khi read thành
+            công thì watchdog/stop không có tay cầm để terminate ffmpeg đang
+            kẹt, và luồng producer cũ sẽ rò rỉ sau lần tự khởi động lại.
+            """
+            with self._capture_lock:
+                self._active_capture = capture
             try:
                 ok, frame = capture.read()
             except Exception:
                 ok, frame = False, None
+            finally:
+                with self._capture_lock:
+                    if self._active_capture is capture:
+                        self._active_capture = None
             if ok and frame is not None:
                 capture.push_back(frame)
                 if not self._hwaccel_logged:
@@ -2461,7 +2516,7 @@ class RecognitionWorker:
                         frame,
                         frame_captured_at=frame_captured_at,
                     )
-                    vehicle_boxes = self._vehicle_crop_boxes(
+                    vehicle_candidates = self._vehicle_crop_candidates(
                         tracked_objects, width, height
                     )
 
@@ -2532,8 +2587,8 @@ class RecognitionWorker:
                     # vào bộ dò biển 384x384 chỉ làm biển co lại (xem
                     # _vehicle_crop_boxes). Dò chuyển động vẫn chạy để giữ mô
                     # hình nền MOG2 đúng nhịp cho lúc phải lùi về đường cũ.
-                    if vehicle_boxes:
-                        crop_boxes = vehicle_boxes
+                    if vehicle_candidates:
+                        crop_candidates = vehicle_candidates
                         force_full_scan = False
                     else:
                         if force_full_scan:
@@ -2565,21 +2620,23 @@ class RecognitionWorker:
                         roi_h, roi_w = roi_frame.shape[:2]
                         # Đưa về toạ độ khung ĐẦY ĐỦ để hai đường đi dùng chung
                         # một chỗ cắt và một cách tính offset.
-                        crop_boxes = []
+                        crop_candidates = []
                         for mb in merged_bboxes:
                             ex1, ey1, ex2, ey2 = self._expand_motion_box(
                                 mb, roi_w, roi_h
                             )
-                            crop_boxes.append(
-                                (
+                            crop_candidates.append(
+                                ((
                                     roi_x + ex1,
                                     roi_y + ey1,
                                     roi_x + ex2,
                                     roi_y + ey2,
-                                )
+                                ), UNKNOWN_VEHICLE_TYPE)
                             )
 
-                    for cx1, cy1, cx2, cy2 in crop_boxes:
+                    for (
+                        cx1, cy1, cx2, cy2
+                    ), vehicle_type in crop_candidates:
                         if self._queue.full():
                             self.drops_counter.tick()
                             break
@@ -2613,7 +2670,8 @@ class RecognitionWorker:
                             # thẳng, KHÔNG cộng roi_y thêm lần nữa.
                             "roi_x_offset": int(cx1),
                             "roi_y_offset": int(cy1),
-                            "thumbnail": thumb_b64
+                            "thumbnail": thumb_b64,
+                            "vehicle_type": vehicle_type,
                         }
                         # Hàng đợi còn ngắn thì chuyền thẳng khung trong bộ nhớ.
                         # Ghi JPEG ra đĩa rồi đọc lại chiếm 26% CPU (py-spy),

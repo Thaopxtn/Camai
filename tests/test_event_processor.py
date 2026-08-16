@@ -198,3 +198,26 @@ class EventProcessorTest(TestCase):
                     for camera_id in processor._active_tracks
                 )
             )
+
+    def test_vehicle_type_is_kept_in_completed_event(self) -> None:
+        prediction = _prediction("30A12345", (20, 40, 100, 70))
+        with tempfile.TemporaryDirectory() as directory:
+            database = _FakeDatabase()
+            processor = EventProcessor(
+                self._settings(Path(directory)),
+                database,
+                _FakeEngine([prediction]),
+            )
+            frame = np.zeros((180, 320, 3), dtype=np.uint8)
+
+            processor.analyze_and_store(
+                frame,
+                "cam_1",
+                "Gate",
+                "Entrance",
+                vehicle_type="Xe máy",
+            )
+            events = processor.flush_expired("cam_1", force=True)
+
+            self.assertEqual(events[0]["vehicle_type"], "Xe máy")
+            self.assertEqual(database.records[0].vehicle_type, "Xe máy")

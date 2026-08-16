@@ -764,6 +764,7 @@ class VehicleTracker:
         max_display_missed: int = 1,
         duplicate_iou: float = 0.65,
         min_display_score: float = 0.0,
+        immediate_display_confidence: float = 0.65,
     ) -> None:
         if max_missed_frames < 0:
             raise ValueError("max_missed_frames must be non-negative")
@@ -774,6 +775,7 @@ class VehicleTracker:
         self.max_display_missed = max_display_missed
         self.duplicate_iou = duplicate_iou
         self.min_display_score = min_display_score
+        self.immediate_display_confidence = immediate_display_confidence
         self._tracks: list[_VehicleTrack] = []
         self._next_track_id = 1
         # Track vừa rời khung hình ở lần update gần nhất, chờ caller thu nhận.
@@ -967,8 +969,12 @@ class VehicleTracker:
 
         snapshots = []
         for track in sorted(self._tracks, key=lambda item: item.track_id):
-            # Chỉ hiện hộp đã được xác nhận qua nhiều khung và còn bám thực tế.
-            if track.hits < self.min_hits:
+            # Detection mạnh được hiện ngay để không bỏ lỡ xe chạy nhanh. Hộp
+            # yếu vẫn phải qua min_hits để lọc nhiễu một khung như trước.
+            if (
+                track.hits < self.min_hits
+                and track.display_score < self.immediate_display_confidence
+            ):
                 continue
             if track.missed > self.max_display_missed:
                 continue

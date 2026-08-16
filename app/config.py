@@ -47,6 +47,20 @@ class Settings(BaseSettings):
     ai_event_cooldown_seconds: int = Field(default=12, ge=1, le=3600)
     ai_track_timeout_seconds: float = Field(default=1.5, ge=0.5, le=30.0)
     ai_reconnect_seconds: int = Field(default=5, ge=1, le=120)
+    # Watchdog độc lập với vòng đọc khung. Vòng đọc đã tự reconnect khi ffmpeg
+    # trả lỗi, còn watchdog xử lý trường hợp khó hơn: decoder/worker bị kẹt và
+    # không trả lỗi nữa. Mỗi camera được khởi động lại riêng, có backoff để NVR
+    # đang mất mạng không bị dội kết nối liên tục.
+    ai_watchdog_enabled: bool = True
+    ai_watchdog_stall_seconds: float = Field(default=45.0, ge=15.0, le=600.0)
+    ai_watchdog_startup_grace_seconds: float = Field(
+        default=90.0, ge=30.0, le=900.0
+    )
+    ai_watchdog_backoff_seconds: float = Field(default=30.0, ge=5.0, le=600.0)
+    ai_watchdog_max_backoff_seconds: float = Field(
+        default=300.0, ge=30.0, le=3600.0
+    )
+    ai_watchdog_max_parallel_restarts: int = Field(default=2, ge=1, le=8)
     vehicle_detection_enabled: bool = True
     vehicle_model_path: Path = Path(
         "/root/.cache/camai/yolo26s.pt"
@@ -103,7 +117,12 @@ class Settings(BaseSettings):
     # vehicle_detection_confidence có thể để thấp mà không sinh hộp ảo.
     vehicle_track_init_confidence: float = Field(default=0.35, ge=0.01, le=1.0)
     # Số khung liên tiếp phải khớp trước khi hiện hộp (lọc nhiễu 1-2 khung).
+    # Detection thật sự rõ có thể hiện ngay theo ngưỡng bên dưới để xe chạy
+    # nhanh không đi qua gần hết khung rồi nhãn mới xuất hiện.
     vehicle_track_min_hits: int = Field(default=2, ge=1, le=10)
+    vehicle_track_immediate_confidence: float = Field(
+        default=0.65, ge=0.0, le=1.0
+    )
     # Chỉ hiện hộp còn bám sát thực tế; vượt quá là hộp suy đoán đang trôi.
     vehicle_track_max_display_missed: int = Field(default=1, ge=0, le=10)
     # Ngưỡng IoU để coi hai track là trùng nhau trên cùng một xe.

@@ -1,0 +1,24 @@
+# Chạy dự án ĐỘC LẬP, không đụng dự án/cổng khác.
+# Compose tự động merge file này lên trên docker-compose.yml.
+#
+# - name: đặt tên project riêng -> container, network, volume đều có tiền tố
+#   "camai-backend_", cô lập hoàn toàn khỏi các compose project khác.
+# - backend host port đổi 8000 -> 8123 (cổng 8000 đang bị container khác chiếm).
+#   Cổng TRONG container vẫn là 8000, nên không cần đổi gì thêm.
+
+name: camai-backend
+
+services:
+  backend:
+    # !override để THAY THẾ hẳn danh sách ports của file gốc (mặc định Compose
+    # sẽ GỘP hai danh sách -> vẫn cố bind 8000 và bị đụng cổng).
+    ports: !override
+      # KHÔNG dùng lại 8123: một tiến trình wslrelay còn sót lại đang lắng nghe
+      # 127.0.0.1:8123. Binding đó CỤ THỂ HƠN 0.0.0.0:8123 của Docker nên
+      # Windows đẩy MỌI kết nối loopback vào cái relay chết đó — bắt tay TCP
+      # xong rồi im lặng cho tới khi hết giờ (~30s). Triệu chứng: trang tải ì
+      # ạch hoặc trắng, trình phát video không kịp mở luồng, trong khi curl
+      # NGAY TRONG container vẫn trả lời trong ~0,03s.
+      # Cách nhận biết: netstat -ano | findstr :<cổng> — nếu thấy hai listener,
+      # một 0.0.0.0 (com.docker.backend) và một 127.0.0.1 (wslrelay), thì đổi cổng.
+      - "127.0.0.1:8124:8000"   # Truy cập: http://localhost:8124

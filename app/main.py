@@ -6,11 +6,11 @@ import logging
 import os
 import subprocess
 from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from dataclasses import asdict
 
 import cv2
 import httpx
@@ -155,6 +155,26 @@ STATIC_DIR = Path(__file__).parent / "static"
 NVR_STATUS_DETAIL: dict[str, str] = {}
 
 
+@dataclass(slots=True)
+class CameraWatchdogState:
+    """Trạng thái supervisor giữ ngoài worker để còn tồn tại qua lần restart."""
+
+    worker_identity: int = 0
+    observed_at: float = 0.0
+    unhealthy_since: float | None = None
+    stable_since: float | None = None
+    restart_count: int = 0
+    consecutive_restarts: int = 0
+    next_restart_at: float = 0.0
+    restarting: bool = False
+    last_restart_at: str | None = None
+    last_restart_reason: str | None = None
+    last_restart_result: str | None = None
+
+
+CAMERA_WATCHDOG_STATES: dict[str, CameraWatchdogState] = {}
+
+
 async def register_camera_to_go2rtc(camera_id: str, rtsp_url: str) -> None:
     if rtsp_url.startswith("file://"):
         return
@@ -261,13 +281,206 @@ async def initialize_camera_workers(cameras: list[CameraRecord]) -> None:
     )
 
 
+def _camera_watchdog_reason(
+    camera: CameraRecord,
+    stat: dict,
+    state: CameraWatchdogState,
+    *,
+    now_monotonic: float,
+    now_utc: datetime,
+    stall_seconds: float,
+    startup_grace_seconds: float,
+) -> str | None:
+    """Trả lý do cần restart, hoặc None khi worker vẫn đang tự phục hồi được."""
+    if (
+        not settings.ai_watchdog_enabled
+        or not settings.ai_enabled
+        or not bool(camera.enabled)
+        or camera.rtsp_url.startswith("file://")
+        or stat.get("file_completed")
+        or stat.get("enabled") is False
+        or state.restarting
+    ):
+        return None
+
+    observed_for = max(0.0, now_monotonic - state.observed_at)
+    if not stat:
+        if observed_for >= startup_grace_seconds:
+            return "worker_missing"
+        return None
+
+    if not stat.get("running") and observed_for >= min(15.0, startup_grace_seconds):
+        return "worker_stopped"
+
+    last_frame_at = stat.get("last_frame_at")
+    if last_frame_at:
+        try:
+            captured = datetime.fromisoformat(last_frame_at)
+            if captured.tzinfo is None:
+                captured = captured.replace(tzinfo=timezone.utc)
+            if (now_utc - captured).total_seconds() >= stall_seconds:
+                return "frames_stalled"
+        except (TypeError, ValueError):
+            if observed_for >= startup_grace_seconds:
+                return "invalid_frame_timestamp"
+        return None
+
+    if observed_for >= startup_grace_seconds:
+        return "no_initial_frame"
+    return None
+
+
+def _camera_watchdog_backoff(state: CameraWatchdogState) -> float:
+    base = float(settings.ai_watchdog_backoff_seconds)
+    maximum = float(settings.ai_watchdog_max_backoff_seconds)
+    exponent = max(0, min(state.consecutive_restarts - 1, 10))
+    return min(maximum, base * (2**exponent))
+
+
+def _watchdog_public_status(
+    camera_id: str, *, now_monotonic: float | None = None
+) -> dict:
+    state = CAMERA_WATCHDOG_STATES.get(camera_id)
+    if state is None:
+        return {
+            "enabled": bool(settings.ai_watchdog_enabled),
+            "restarting": False,
+            "restart_count": 0,
+            "last_restart_at": None,
+            "last_restart_reason": None,
+            "last_restart_result": None,
+            "retry_in_seconds": 0.0,
+        }
+    if now_monotonic is None:
+        try:
+            now_monotonic = asyncio.get_running_loop().time()
+        except RuntimeError:
+            now_monotonic = state.next_restart_at
+    return {
+        "enabled": bool(settings.ai_watchdog_enabled),
+        "restarting": state.restarting,
+        "restart_count": state.restart_count,
+        "last_restart_at": state.last_restart_at,
+        "last_restart_reason": state.last_restart_reason,
+        "last_restart_result": state.last_restart_result,
+        "retry_in_seconds": round(
+            max(0.0, state.next_restart_at - now_monotonic), 1
+        ),
+    }
+
+
+async def _restart_stalled_camera(
+    camera: CameraRecord,
+    reason: str,
+    state: CameraWatchdogState,
+) -> None:
+    """Dọn decoder/go2rtc và dựng lại đúng một camera đang treo."""
+    loop = asyncio.get_running_loop()
+    state.restarting = True
+    state.restart_count += 1
+    state.consecutive_restarts += 1
+    state.last_restart_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    state.last_restart_reason = reason
+    state.last_restart_result = "running"
+    delay = _camera_watchdog_backoff(state)
+    state.next_restart_at = loop.time() + delay
+    LOGGER.warning(
+        "camera_watchdog_restart camera_id=%s reason=%s attempt=%s backoff_seconds=%.1f",
+        camera.id,
+        reason,
+        state.restart_count,
+        delay,
+    )
+
+    try:
+        old_worker = workers.pop(camera.id, None)
+        if old_worker is not None:
+            old_worker.set_enabled(False)
+            await asyncio.to_thread(old_worker.stop)
+
+        # Xoá cả alias lẫn nguồn NVR sau khi worker đã ngắt. Việc PUT đè URL
+        # không đóng producer cũ của go2rtc; producer treo có thể tiếp tục giữ
+        # cổng/phiên cũ mãi dù cấu hình mới đã đúng.
+        names = [camera.id]
+        if camera.stream_key:
+            names.append(camera.stream_key)
+        for name in names:
+            try:
+                await remove_go2rtc_stream(name)
+            except Exception:
+                LOGGER.warning(
+                    "camera_watchdog_stream_remove_failed camera_id=%s stream=%s",
+                    camera.id,
+                    name,
+                )
+        await asyncio.sleep(0.25)
+
+        current = await asyncio.to_thread(database.get_camera, camera.id)
+        if not current or not bool(current.get("enabled")):
+            state.last_restart_result = "cancelled"
+            return
+        camera = CameraRecord(**current)
+        if camera.stream_key:
+            await ensure_nvr_source_stream(camera)
+
+        worker = await initialize_camera_worker(camera)
+        if worker is None:
+            raise RuntimeError("worker initialization returned no worker")
+
+        state.worker_identity = id(worker)
+        state.observed_at = loop.time()
+        state.unhealthy_since = None
+        state.stable_since = None
+        state.last_restart_result = "success"
+        LOGGER.info(
+            "camera_watchdog_recovered camera_id=%s attempt=%s",
+            camera.id,
+            state.restart_count,
+        )
+    except asyncio.CancelledError:
+        state.last_restart_result = "cancelled"
+        raise
+    except Exception as exc:
+        state.last_restart_result = "failed"
+        LOGGER.exception(
+            "camera_watchdog_restart_failed camera_id=%s reason=%s error_type=%s",
+            camera.id,
+            reason,
+            type(exc).__name__,
+        )
+    finally:
+        state.restarting = False
+
+
 async def health_monitor_loop():
     last_status: dict[str, str] = {}
     while True:
-        for cam_id, worker in list(workers.items()):
+        loop = asyncio.get_running_loop()
+        now_monotonic = loop.time()
+        now_utc = datetime.now(timezone.utc)
+        camera_rows = await asyncio.to_thread(database.list_cameras)
+        cameras = {row["id"]: CameraRecord(**row) for row in camera_rows}
+        restart_jobs = []
+
+        for cam_id, camera in cameras.items():
             try:
-                stat = worker.status()
-                now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+                worker = workers.get(cam_id)
+                stat = worker.status() if worker is not None else {}
+                state = CAMERA_WATCHDOG_STATES.setdefault(
+                    cam_id,
+                    CameraWatchdogState(
+                        worker_identity=id(worker) if worker is not None else 0,
+                        observed_at=now_monotonic,
+                    ),
+                )
+                identity = id(worker) if worker is not None else 0
+                if state.worker_identity != identity and not state.restarting:
+                    state.worker_identity = identity
+                    state.observed_at = now_monotonic
+                    state.unhealthy_since = None
+                    state.stable_since = None
+
+                now = now_utc.isoformat(timespec="milliseconds")
                 
                 last_frame_at = stat.get("last_frame_at")
                 frame_is_stale = False
@@ -299,8 +512,60 @@ async def health_monitor_loop():
                         now,
                     )
                     last_status[cam_id] = status
+
+                reason = _camera_watchdog_reason(
+                    camera,
+                    stat,
+                    state,
+                    now_monotonic=now_monotonic,
+                    now_utc=now_utc,
+                    stall_seconds=float(settings.ai_watchdog_stall_seconds),
+                    startup_grace_seconds=float(
+                        settings.ai_watchdog_startup_grace_seconds
+                    ),
+                )
+                if reason is None:
+                    state.unhealthy_since = None
+                    if stat.get("stream_connected") and last_frame_at:
+                        if state.stable_since is None:
+                            state.stable_since = now_monotonic
+                        elif (
+                            now_monotonic - state.stable_since
+                            >= float(settings.ai_watchdog_stall_seconds)
+                        ):
+                            state.consecutive_restarts = 0
+                            state.next_restart_at = 0.0
+                    continue
+
+                state.stable_since = None
+                if state.unhealthy_since is None:
+                    state.unhealthy_since = now_monotonic
+                if not state.restarting and now_monotonic >= state.next_restart_at:
+                    state.restarting = True
+                    restart_jobs.append(
+                        _restart_stalled_camera(camera, reason, state)
+                    )
             except Exception:
                 LOGGER.exception("Health monitor failed for camera %s", cam_id)
+
+        deleted_ids = set(CAMERA_WATCHDOG_STATES) - set(cameras)
+        for cam_id in deleted_ids:
+            CAMERA_WATCHDOG_STATES.pop(cam_id, None)
+            last_status.pop(cam_id, None)
+
+        if restart_jobs:
+            limiter = asyncio.Semaphore(
+                int(settings.ai_watchdog_max_parallel_restarts)
+            )
+
+            async def restart_with_limit(job) -> None:
+                async with limiter:
+                    await job
+
+            await asyncio.gather(
+                *(restart_with_limit(job) for job in restart_jobs),
+                return_exceptions=True,
+            )
         await asyncio.sleep(15)
 
 
@@ -551,7 +816,14 @@ async def health() -> dict:
     except httpx.HTTPError:
         pass
     
-    recognition_statuses = {cam_id: w.status() for cam_id, w in workers.items()}
+    loop_now = asyncio.get_running_loop().time()
+    recognition_statuses = {}
+    for cam_id, worker in workers.items():
+        stat = worker.status()
+        stat["watchdog"] = _watchdog_public_status(
+            cam_id, now_monotonic=loop_now
+        )
+        recognition_statuses[cam_id] = stat
     return {
         "status": "ok",
         "go2rtc_online": go2rtc_online,
@@ -870,6 +1142,8 @@ async def get_app_settings() -> dict:
 @app.put("/api/settings")
 async def update_app_settings(data: dict) -> dict:
     """Lưu và áp ngay. Tham số cần dựng lại tiến trình con thì báo rõ."""
+    if "thay_doi" not in data:
+        raise HTTPException(status_code=422, detail="Missing thay_doi object")
     doi = data.get("thay_doi") or {}
     if not isinstance(doi, dict):
         raise HTTPException(status_code=400, detail="thay_doi phải là object")
@@ -1112,6 +1386,8 @@ async def upload_camera(
 @app.delete("/api/cameras/{camera_id}")
 async def delete_camera(camera_id: str) -> dict:
     camera = database.get_camera(camera_id)
+    if not camera:
+        raise HTTPException(status_code=404, detail="Camera not found")
     database.delete_camera(camera_id)
     worker = workers.pop(camera_id, None)
     if worker:
@@ -1529,6 +1805,13 @@ def list_events(
     limit: int = Query(default=48, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
+    for d_str in (date_from, date_to):
+        if d_str:
+            try:
+                datetime.fromisoformat(d_str.replace("Z", "+00:00"))
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"Invalid ISO 8601 date format: {d_str}")
+
     compact_search = normalize_plate(search) if search else ""
     return database.list_events(
         search=compact_search,

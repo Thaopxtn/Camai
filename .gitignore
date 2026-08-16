@@ -9,3 +9,8 @@ events/
 queue/
 backlog/
 .env
+launcher/build/
+launcher/dist/
+Output/
+release/
+*.spec.bak

@@ -157,6 +157,42 @@ class UltralyticsVehicleDetectorTest(TestCase):
 
 
 class VehicleTrackerTest(TestCase):
+    def test_strong_vehicle_is_published_on_first_frame(self) -> None:
+        tracker = VehicleTracker(
+            min_hits=2,
+            immediate_display_confidence=0.65,
+        )
+
+        strong = tracker.update(
+            [_detection((100, 100, 150, 180), score=0.76)],
+            640,
+            360,
+        )
+
+        self.assertEqual(len(strong), 1)
+        self.assertEqual(strong[0]["category"], "Xe máy")
+        self.assertEqual(strong[0]["hits"], 1)
+
+    def test_weak_vehicle_still_waits_for_confirmation(self) -> None:
+        tracker = VehicleTracker(
+            min_hits=2,
+            immediate_display_confidence=0.65,
+        )
+
+        first = tracker.update(
+            [_detection((100, 100, 150, 180), score=0.50)],
+            640,
+            360,
+        )
+        second = tracker.update(
+            [_detection((102, 100, 152, 180), score=0.50)],
+            640,
+            360,
+        )
+
+        self.assertEqual(first, [])
+        self.assertEqual(len(second), 1)
+
     def test_track_id_stays_stable_for_moving_vehicle(self) -> None:
         # min_hits=1: mặc định là 2 (cần thấy hai lần mới công bố, để chống hộp
         # ảo). Kiểm thử này đo tính ỔN ĐỊNH của mã bám, nên cho công bố ngay từ
